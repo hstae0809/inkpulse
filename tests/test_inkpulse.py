@@ -111,3 +111,30 @@ def test_index_page_renders(client) -> None:
     res = client.get("/")
     assert res.status_code == 200
     assert "InkPulse" in res.get_data(as_text=True)
+
+
+def test_feedback_crud(client) -> None:
+    create_res = client.post(
+        "/api/feedbacks",
+        json={
+            "author": "여동생",
+            "category": "기능 제안",
+            "content": "글꼴 크기 조절 버튼이 있으면 좋겠어요!",
+            "episode_context": "1화. 시작",
+        },
+    )
+    assert create_res.status_code == 201
+    fb = create_res.get_json()
+    assert fb["author"] == "여동생"
+    assert fb["status"] == "open"
+
+    list_res = client.get("/api/feedbacks")
+    assert list_res.status_code == 200
+    assert any(item["id"] == fb["id"] for item in list_res.get_json())
+
+    upd_res = client.put(f"/api/feedbacks/{fb['id']}", json={"status": "done"})
+    assert upd_res.status_code == 200
+    assert upd_res.get_json()["status"] == "done"
+
+    del_res = client.delete(f"/api/feedbacks/{fb['id']}")
+    assert del_res.status_code == 200

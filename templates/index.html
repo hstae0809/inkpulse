@@ -35,6 +35,7 @@
         <span id="countdownText">예약된 업로드 없음</span>
       </div>
       <button id="notifyPermBtn" class="btn btn-ghost btn-sm" title="브라우저 알림 권한 요청">🔔 알림 허용</button>
+      <button id="openFeedbackModalBtn" class="btn btn-ghost btn-sm" title="사용 중 불편한 점이나 의견 보내기">💬 피드백</button>
       <button id="themeToggleBtn" class="btn btn-ghost btn-sm" title="다크모드 전환">🌙 다크</button>
     </div>
   </header>
@@ -136,6 +137,46 @@
             <button type="submit" class="btn btn-primary btn-sm">추가</button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Feedback Collection Modal -->
+  <div id="feedbackModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>실사용 피드백 보내기 및 내역</h3>
+        <button id="closeFeedbackModalBtn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="feedbackForm" class="feedback-form">
+          <div class="feedback-form-row">
+            <input type="text" id="feedbackAuthor" placeholder="작성자 (예: 여동생)" maxlength="40" />
+            <select id="feedbackCategory" class="select-input">
+              <option value="불편함/버그">불편함 / 버그</option>
+              <option value="기능 제안" selected>기능 제안</option>
+              <option value="UI/디자인">UI / 디자인</option>
+              <option value="맞춤법">맞춤법 검사</option>
+              <option value="기타">기타</option>
+            </select>
+          </div>
+          <textarea
+            id="feedbackContent"
+            class="feedback-textarea"
+            rows="3"
+            placeholder="쓰면서 불편했던 점, 있으면 좋을 기능(예: 글꼴 크기 조절, 단축키 등)을 편하게 남겨 주세요!"
+            required
+          ></textarea>
+          <div class="feedback-submit-row">
+            <button type="submit" class="btn btn-primary btn-sm">피드백 저장</button>
+          </div>
+        </form>
+
+        <div class="feedback-list-header">
+          <h4>수집된 피드백 목록</h4>
+          <span id="feedbackCountBadge" class="provider-badge">0건</span>
+        </div>
+        <div id="feedbackListContainer" class="feedback-list"></div>
       </div>
     </div>
   </div>

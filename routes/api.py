@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from flask import Blueprint, jsonify, request
 
-from models import Episode, PlatformPreset, Project, db
+from models import Episode, Feedback, PlatformPreset, Project, db
 from services.spellcheck_service import SpellCheckService
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
@@ -268,3 +268,59 @@ def list_schedules():
             }
         )
     return jsonify(payload)
+
+
+# --- User Feedback Collection CRUD ---
+
+
+@api_bp.route("/feedbacks", methods=["GET"])
+def list_feedbacks():
+    items = Feedback.query.order_by(Feedback.created_at.desc(), Feedback.id.desc()).all()
+    return jsonify([f.to_dict() for f in items])
+
+
+@api_bp.route("/feedbacks", methods=["POST"])
+def create_feedback():
+    data = request.get_json(silent=True) or {}
+    content = str(data.get("content", "")).strip()
+    if not content:
+        return jsonify({"error": "피드백 내용을 입력해 주세요."}), 400
+
+    author = str(data.get("author", "")).strip() or "익명"
+    category = str(data.get("category", "")).strip() or "기능 제안"
+    episode_context = str(data.get("episode_context", "")).strip()[:150]
+
+    fb = Feedback(
+        author=author[:60],
+        category=category[:40],
+        content=content,
+        status="open",
+        episode_context=episode_context,
+    )
+    db.session.add(fb)
+    db.session.commit()
+    return jsonify(fb.to_dict()), 201
+
+
+@api_bp.route("/feedbacks/<int:feedback_id>", methods=["PUT"])
+def update_feedback(feedback_id: int):
+    fb = db.session.get(Feedback, feedback_id)
+    if fb is None:
+        return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "status" in data and data["status"] in ("open", "done"):
+        fb.status = data["status"]
+    db.session.commit()
+    return jsonify(fb.to_dict())
+
+
+@api_bp.route("/feedbacks/<int:feedback_id>", methods=["DELETE"])
+def delete_feedback(feedback_id: int):
+    fb = db.session.get(Feedback, feedback_id)
+    if fb is None:
+        return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
+
+    db.session.delete(fb)
+    db.session.commit()
+    return jsonify({"deleted": True, "id": feedback_id})

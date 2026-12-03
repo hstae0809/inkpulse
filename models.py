@@ -126,6 +126,31 @@ class Episode(db.Model):
         return data
 
 
+class Feedback(db.Model):
+    """User feedback entries collected during real-world writing tests."""
+
+    __tablename__ = "feedbacks"
+
+    id = db.Column(db.Integer, primary_key=True)
+    author = db.Column(db.String(60), nullable=False, default="익명")
+    category = db.Column(db.String(40), nullable=False, default="기능 제안")
+    content = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="open")  # "open" | "done"
+    episode_context = db.Column(db.String(150), nullable=False, default="")
+    created_at = db.Column(db.DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "author": self.author,
+            "category": self.category,
+            "content": self.content,
+            "status": self.status,
+            "episode_context": self.episode_context,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 def seed_initial_data() -> None:
     """Seed default platform presets and one welcome project/episode if DB is empty."""
     existing_presets = {p.name for p in PlatformPreset.query.all()}

@@ -46,6 +46,15 @@ const els = {
   spellIssueList: document.getElementById("spellIssueList"),
   countdownText: document.getElementById("countdownText"),
   notifyPermBtn: document.getElementById("notifyPermBtn"),
+  openFeedbackModalBtn: document.getElementById("openFeedbackModalBtn"),
+  closeFeedbackModalBtn: document.getElementById("closeFeedbackModalBtn"),
+  feedbackModal: document.getElementById("feedbackModal"),
+  feedbackForm: document.getElementById("feedbackForm"),
+  feedbackAuthor: document.getElementById("feedbackAuthor"),
+  feedbackCategory: document.getElementById("feedbackCategory"),
+  feedbackContent: document.getElementById("feedbackContent"),
+  feedbackCountBadge: document.getElementById("feedbackCountBadge"),
+  feedbackListContainer: document.getElementById("feedbackListContainer"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   toastContainer: document.getElementById("toastContainer"),
 };
@@ -727,10 +736,114 @@ function bindEvents() {
   els.runSpellcheckBtn.addEventListener("click", runSpellcheck);
   els.applyAllFixesBtn.addEventListener("click", applyAllFixes);
   els.notifyPermBtn.addEventListener("click", requestNotificationPermission);
+
+  els.openFeedbackModalBtn.addEventListener("click", async () => {
+    els.feedbackModal.classList.remove("hidden");
+    await loadFeedbacks();
+  });
+  els.closeFeedbackModalBtn.addEventListener("click", () => {
+    els.feedbackModal.classList.add("hidden");
+  });
+  els.feedbackModal.addEventListener("click", (e) => {
+    if (e.target === els.feedbackModal) els.feedbackModal.classList.add("hidden");
+  });
+  els.feedbackForm.addEventListener("submit", submitFeedback);
+
   els.themeToggleBtn.addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme") || "light";
     applyTheme(cur === "dark" ? "light" : "dark");
   });
+}
+
+// --- User Feedback Collection ---
+
+async function loadFeedbacks() {
+  try {
+    const items = await apiFetch("/api/feedbacks");
+    els.feedbackCountBadge.textContent = `${items.length}건`;
+    els.feedbackListContainer.innerHTML = "";
+    if (items.length === 0) {
+      els.feedbackListContainer.innerHTML =
+        '<div class="spell-summary">아직 등록된 피드백이 없습니다.</div>';
+      return;
+    }
+
+    for (const fb of items) {
+      const isDone = fb.status === "done";
+      const card = document.createElement("div");
+      card.className = `feedback-item ${isDone ? "is-done" : ""}`;
+      const statusBadge = isDone
+        ? '<span class="badge badge-exceeded">반영 완료</span>'
+        : '<span class="badge badge-under">검토 중</span>';
+      const dateStr = fb.created_at
+        ? new Date(fb.created_at).toLocaleString("ko-KR", { hour12: false })
+        : "";
+
+      card.innerHTML = `
+        <div class="feedback-item-top">
+          <div>
+            <span class="issue-category">${escapeHtml(fb.category)}</span>
+            <strong>${escapeHtml(fb.author)}</strong>
+            ${statusBadge}
+          </div>
+          <span class="issue-loc">${escapeHtml(dateStr)}</span>
+        </div>
+        <div class="feedback-item-content">${escapeHtml(fb.content)}</div>
+        <div class="feedback-item-actions">
+          <button class="btn btn-ghost btn-sm toggle-fb-btn">${isDone ? "다시 열기" : "반영 완료"}</button>
+          <button class="btn btn-danger-ghost btn-sm del-fb-btn">삭제</button>
+        </div>
+      `;
+
+      card.querySelector(".toggle-fb-btn").addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/feedbacks/${fb.id}`, {
+            method: "PUT",
+            body: JSON.stringify({ status: isDone ? "open" : "done" }),
+          });
+          await loadFeedbacks();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      card.querySelector(".del-fb-btn").addEventListener("click", async () => {
+        if (!confirm("이 피드백을 삭제할까요?")) return;
+        try {
+          await apiFetch(`/api/feedbacks/${fb.id}`, { method: "DELETE" });
+          await loadFeedbacks();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      els.feedbackListContainer.appendChild(card);
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function submitFeedback(e) {
+  e.preventDefault();
+  const content = els.feedbackContent.value.trim();
+  if (!content) return;
+  try {
+    await apiFetch("/api/feedbacks", {
+      method: "POST",
+      body: JSON.stringify({
+        author: els.feedbackAuthor.value.trim() || "익명",
+        category: els.feedbackCategory.value,
+        content,
+        episode_context: els.episodeTitleInput.value.trim() || "",
+      }),
+    });
+    els.feedbackContent.value = "";
+    await loadFeedbacks();
+    showToast("피드백이 저장되었습니다. 소중한 의견 감사합니다!");
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 // --- Bootstrap ---
