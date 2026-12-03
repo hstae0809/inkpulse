@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
+import time
+from collections import defaultdict
+
 from flask import Blueprint, jsonify, request, session, url_for
 
 from models import (
@@ -18,25 +22,57 @@ from services.spellcheck_service import SpellCheckService
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 spellcheck_service = SpellCheckService()
 
+# In-memory login brute-force protection: max 15 failed attempts per 5 minutes per IP
+_LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
+_LOGIN_WINDOW_SEC = 300.0
+_LOGIN_MAX_FAILURES = 15
 
-def _current_user() -> User | None:
+
+def _client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def _is_login_rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    recent = [ts for ts in _LOGIN_FAILURES.get(ip, []) if now - ts < _LOGIN_WINDOW_SEC]
+    _LOGIN_FAILURES[ip] = recent
+    return len(recent) >= _LOGIN_MAX_FAILURES
+
+
+def _record_login_failure(ip: str) -> None:
+    _LOGIN_FAILURES[ip].append(time.monotonic())
+
+
+def _clear_login_failures(ip: str) -> None:
+    _LOGIN_FAILURES.pop(ip, None)
+
+
+def _current_user(require_csrf_token: bool = False) -> User | None:
     uid = session.get("user_id")
     sess_token = session.get("workspace_token")
     if not uid or not sess_token:
         return None
     user = db.session.get(User, uid)
-    if user is None or user.workspace_token != sess_token:
+    if user is None or not hmac.compare_digest(user.workspace_token, str(sess_token)):
         return None
-    header_token = request.headers.get("X-Workspace-Token")
-    if header_token and header_token != user.workspace_token:
+
+    header_token = request.headers.get("X-Workspace-Token", "")
+    if require_csrf_token:
+        if not header_token or not hmac.compare_digest(header_token, user.workspace_token):
+            return None
+    elif header_token and not hmac.compare_digest(header_token, user.workspace_token):
         return None
     return user
 
 
 def _require_user():
-    user = _current_user()
+    is_mutation = request.method in ("POST", "PUT", "DELETE", "PATCH")
+    user = _current_user(require_csrf_token=is_mutation)
     if user is None:
-        return None, (jsonify({"error": "로그인이 필요합니다."}), 401)
+        return None, (jsonify({"error": "인증이 필요하거나 보안 토큰이 일치하지 않습니다."}), 401)
     return user, None
 
 
@@ -63,6 +99,7 @@ def auth_register():
 
     seed_user_welcome_project(user)
 
+    session.clear()
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token
     return (
@@ -78,14 +115,21 @@ def auth_register():
 
 @api_bp.route("/auth/login", methods=["POST"])
 def auth_login():
+    ip = _client_ip()
+    if _is_login_rate_limited(ip):
+        return jsonify({"error": "로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요."}), 429
+
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
 
     user = User.query.filter_by(username=username).first()
     if user is None or not user.check_password(password):
+        _record_login_failure(ip)
         return jsonify({"error": "아이디 또는 비밀번호가 올바르지 않습니다."}), 401
 
+    _clear_login_failures(ip)
+    session.clear()
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token
     return jsonify(
@@ -389,6 +433,8 @@ def delete_preset(preset_id: int):
     preset = db.session.get(PlatformPreset, preset_id)
     if preset is None:
         return jsonify({"error": "프리셋을 찾을 수 없습니다."}), 404
+    if preset.is_default:
+        return jsonify({"error": "기본 플랫폼 프리셋은 삭제할 수 없습니다."}), 403
     if PlatformPreset.query.count() <= 1:
         return jsonify({"error": "최소 1개의 플랫폼 프리셋은 유지해야 합니다."}), 400
 
@@ -402,6 +448,9 @@ def delete_preset(preset_id: int):
 
 @api_bp.route("/spellcheck", methods=["POST"])
 def run_spellcheck():
+    _, err = _require_user()
+    if err:
+        return err
     data = request.get_json(silent=True) or {}
     text_body = str(data.get("text", ""))
     result = spellcheck_service.inspect(text_body)
@@ -456,25 +505,30 @@ def list_schedules():
     return jsonify({"weekly": weekly, "once": one_time})
 
 
-# --- User Feedback Collection CRUD ---
+# --- User Feedback Collection CRUD (Authenticated) ---
 
 
 @api_bp.route("/feedbacks", methods=["GET"])
 def list_feedbacks():
+    _, err = _require_user()
+    if err:
+        return err
     items = Feedback.query.order_by(Feedback.created_at.desc(), Feedback.id.desc()).all()
     return jsonify([f.to_dict() for f in items])
 
 
 @api_bp.route("/feedbacks", methods=["POST"])
 def create_feedback():
+    user, err = _require_user()
+    if err:
+        return err
+
     data = request.get_json(silent=True) or {}
     content = str(data.get("content", "")).strip()
     if not content:
         return jsonify({"error": "피드백 내용을 입력해 주세요."}), 400
 
-    user = _current_user()
-    default_author = user.username if user else "익명"
-    author = str(data.get("author", "")).strip() or default_author
+    author = str(data.get("author", "")).strip() or user.username
     category = str(data.get("category", "")).strip() or "기능 제안"
     episode_context = str(data.get("episode_context", "")).strip()[:150]
 
@@ -492,6 +546,10 @@ def create_feedback():
 
 @api_bp.route("/feedbacks/<int:feedback_id>", methods=["PUT"])
 def update_feedback(feedback_id: int):
+    _, err = _require_user()
+    if err:
+        return err
+
     fb = db.session.get(Feedback, feedback_id)
     if fb is None:
         return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
@@ -505,6 +563,10 @@ def update_feedback(feedback_id: int):
 
 @api_bp.route("/feedbacks/<int:feedback_id>", methods=["DELETE"])
 def delete_feedback(feedback_id: int):
+    _, err = _require_user()
+    if err:
+        return err
+
     fb = db.session.get(Feedback, feedback_id)
     if fb is None:
         return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
