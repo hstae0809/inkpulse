@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>InkPulse — 웹소설 작가 전용 글쓰기 스튜디오</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body>
+  <!-- Top Header Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">InkPulse</span>
+      </div>
+
+      <!-- Platform Preset Selector & Progress Bar -->
+      <div class="platform-widget">
+        <select id="platformSelect" class="select-input" title="연재 플랫폼 기준 선택"></select>
+        <div class="progress-wrapper">
+          <div class="progress-track">
+            <div id="lengthProgressBar" class="progress-fill status-under" style="width: 0%"></div>
+          </div>
+          <span id="lengthStatusText" class="progress-label">0 / 5,000자</span>
+        </div>
+        <button id="openPresetModalBtn" class="btn btn-ghost btn-sm" title="플랫폼 기준 추가·수정">⚙ 기준 설정</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <!-- Nearest Scheduled Upload Countdown -->
+      <div id="scheduleCountdownPill" class="countdown-pill" title="가장 가까운 업로드 예정 시간">
+        <span class="countdown-icon">⏰</span>
+        <span id="countdownText">예약된 업로드 없음</span>
+      </div>
+      <button id="notifyPermBtn" class="btn btn-ghost btn-sm" title="브라우저 알림 권한 요청">🔔 알림 허용</button>
+      <button id="themeToggleBtn" class="btn btn-ghost btn-sm" title="다크모드 전환">🌙 다크</button>
+    </div>
+  </header>
+
+  <!-- Main 3-Pane Workspace -->
+  <main class="workspace">
+    <!-- Left Sidebar: Projects & Episodes -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <h2>내 작품</h2>
+        <button id="newProjectBtn" class="btn btn-primary btn-sm">+ 새 작품</button>
+      </div>
+      <div id="projectList" class="project-list"></div>
+    </aside>
+
+    <!-- Center: Focused Writing Editor -->
+    <section class="editor-pane">
+      <div id="emptyState" class="empty-state hidden">
+        <p>좌측에서 작품과 회차를 선택하거나 새로 만들어 집필을 시작하세요.</p>
+      </div>
+
+      <div id="editorContainer" class="editor-container">
+        <div class="editor-toolbar">
+          <input
+            type="text"
+            id="episodeTitleInput"
+            class="episode-title-input"
+            placeholder="회차 제목을 입력하세요..."
+          />
+          <div class="editor-toolbar-actions">
+            <label class="schedule-label" for="scheduleInput">업로드 예약</label>
+            <input type="datetime-local" id="scheduleInput" class="datetime-input" />
+            <button id="clearScheduleBtn" class="btn btn-ghost btn-sm" title="예약 해제">✕</button>
+            <button id="saveNowBtn" class="btn btn-primary btn-sm" title="수동 저장 (Ctrl+S)">저장</button>
+          </div>
+        </div>
+
+        <textarea
+          id="episodeContent"
+          class="editor-textarea"
+          placeholder="여기에 이야기를 써 내려가세요..."
+          spellcheck="false"
+        ></textarea>
+
+        <!-- Bottom Live Stats & Auto-Save Status Bar -->
+        <footer class="statusbar">
+          <div class="stats-group">
+            <span>공백 포함 <strong id="statWithSpaces">0</strong>자</span>
+            <span class="divider">|</span>
+            <span>공백 제외 <strong id="statWithoutSpaces">0</strong>자</span>
+            <span class="divider">|</span>
+            <span><strong id="statLines">0</strong>줄</span>
+            <span class="divider">|</span>
+            <span id="platformBadge" class="badge badge-under">최소 기준 미달</span>
+          </div>
+          <div class="save-group">
+            <span id="saveStatus" class="save-status">저장됨</span>
+          </div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- Right Panel: Korean Spellcheck & Style Inspector -->
+    <aside class="inspector-pane">
+      <div class="inspector-header">
+        <div>
+          <h2>맞춤법 · 문체 검사</h2>
+          <span id="spellProviderBadge" class="provider-badge">rule-based-ko-v1</span>
+        </div>
+        <div class="inspector-actions">
+          <button id="runSpellcheckBtn" class="btn btn-primary btn-sm">검사 실행</button>
+          <button id="applyAllFixesBtn" class="btn btn-ghost btn-sm hidden">모두 수정</button>
+        </div>
+      </div>
+
+      <div id="spellSummary" class="spell-summary">
+        '검사 실행' 버튼을 눌러 맞춤법과 문체를 확인하세요.
+      </div>
+      <div id="spellIssueList" class="spell-issue-list"></div>
+    </aside>
+  </main>
+
+  <!-- Platform Preset Settings Modal -->
+  <div id="presetModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>플랫폼별 회차 기준 설정</h3>
+        <button id="closePresetModalBtn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="presetListContainer" class="preset-list"></div>
+
+        <form id="addPresetForm" class="add-preset-form">
+          <h4>새 플랫폼 프리셋 추가</h4>
+          <div class="form-row">
+            <input type="text" id="newPresetName" placeholder="플랫폼 이름 (예: 리디북스)" required />
+            <input type="number" id="newPresetMin" placeholder="최소 글자수" min="100" value="5000" required />
+            <input type="number" id="newPresetRec" placeholder="권장 글자수" min="100" value="5500" required />
+            <button type="submit" class="btn btn-primary btn-sm">추가</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="{{ url_for('static', filename='js/editor.js') }}"></script>
+</body>
+</html>
