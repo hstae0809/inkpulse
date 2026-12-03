@@ -3,10 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>InkPulse — 웹소설 작가 전용 글쓰기 스튜디오</title>
+  <title>InkPulse — {{ current_user.username }}님의 글쓰기 스튜디오</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
 </head>
-<body>
+<body
+  data-workspace-token="{{ current_user.workspace_token }}"
+  data-username="{{ current_user.username }}"
+>
   <!-- Top Header Bar -->
   <header class="topbar">
     <div class="topbar-left">
@@ -24,19 +27,23 @@
           </div>
           <span id="lengthStatusText" class="progress-label">0 / 5,000자</span>
         </div>
-        <button id="openPresetModalBtn" class="btn btn-ghost btn-sm" title="플랫폼 기준 추가·수정">⚙ 기준 설정</button>
+        <button id="openPresetModalBtn" class="btn btn-ghost btn-sm" title="플랫폼 기준 추가·수정">⚙ 기준</button>
       </div>
     </div>
 
     <div class="topbar-right">
       <!-- Nearest Scheduled Upload Countdown -->
-      <div id="scheduleCountdownPill" class="countdown-pill" title="가장 가까운 업로드 예정 시간">
+      <div id="scheduleCountdownPill" class="countdown-pill" title="가장 가까운 연재 업로드 예정 시간">
         <span class="countdown-icon">⏰</span>
         <span id="countdownText">예약된 업로드 없음</span>
       </div>
-      <button id="notifyPermBtn" class="btn btn-ghost btn-sm" title="브라우저 알림 권한 요청">🔔 알림 허용</button>
+      <button id="notifyPermBtn" class="btn btn-ghost btn-sm" title="브라우저 알림 권한 요청">🔔 알림</button>
       <button id="openFeedbackModalBtn" class="btn btn-ghost btn-sm" title="사용 중 불편한 점이나 의견 보내기">💬 피드백</button>
       <button id="themeToggleBtn" class="btn btn-ghost btn-sm" title="다크모드 전환">🌙 다크</button>
+      <div class="user-pill" title="개인 토큰 격리 작업실">
+        <span>👤 {{ current_user.username }}</span>
+        <button id="logoutBtn" class="icon-btn" title="로그아웃">로그아웃</button>
+      </div>
     </div>
   </header>
 
@@ -54,7 +61,7 @@
     <!-- Center: Focused Writing Editor -->
     <section class="editor-pane">
       <div id="emptyState" class="empty-state hidden">
-        <p>좌측에서 작품과 회차를 선택하거나 새로 만들어 집필을 시작하세요.</p>
+        <p>좌측에서 작품과 회차를 선택하거나 '+ 새 작품'을 눌러 집필을 시작하세요.</p>
       </div>
 
       <div id="editorContainer" class="editor-container">
@@ -66,11 +73,24 @@
             placeholder="회차 제목을 입력하세요..."
           />
           <div class="editor-toolbar-actions">
-            <label class="schedule-label" for="scheduleInput">업로드 예약</label>
-            <input type="datetime-local" id="scheduleInput" class="datetime-input" />
-            <button id="clearScheduleBtn" class="btn btn-ghost btn-sm" title="예약 해제">✕</button>
             <button id="saveNowBtn" class="btn btn-primary btn-sm" title="수동 저장 (Ctrl+S)">저장</button>
           </div>
+        </div>
+
+        <!-- Weekly Serial Schedule Bar (Feedback #3: Weekday checkboxes + Time) -->
+        <div class="schedule-bar">
+          <span class="schedule-bar-label">연재 예약</span>
+          <div id="weekdayChips" class="weekday-chips" role="group" aria-label="연재 요일 선택">
+            <button type="button" class="day-chip" data-day="0">월</button>
+            <button type="button" class="day-chip" data-day="1">화</button>
+            <button type="button" class="day-chip" data-day="2">수</button>
+            <button type="button" class="day-chip" data-day="3">목</button>
+            <button type="button" class="day-chip" data-day="4">금</button>
+            <button type="button" class="day-chip" data-day="5">토</button>
+            <button type="button" class="day-chip" data-day="6">일</button>
+          </div>
+          <input type="time" id="scheduleTimeInput" class="time-input" value="21:00" title="업로드 시간" />
+          <button id="clearScheduleBtn" class="btn btn-ghost btn-sm" title="이 작품의 연재 예약 해제">예약 해제</button>
         </div>
 
         <textarea
@@ -103,7 +123,7 @@
       <div class="inspector-header">
         <div>
           <h2>맞춤법 · 문체 검사</h2>
-          <span id="spellProviderBadge" class="provider-badge">rule-based-ko-v1</span>
+          <span id="spellProviderBadge" class="provider-badge">rule-based-ko-v2</span>
         </div>
         <div class="inspector-actions">
           <button id="runSpellcheckBtn" class="btn btn-primary btn-sm">검사 실행</button>
@@ -151,7 +171,13 @@
       <div class="modal-body">
         <form id="feedbackForm" class="feedback-form">
           <div class="feedback-form-row">
-            <input type="text" id="feedbackAuthor" placeholder="작성자 (예: 여동생)" maxlength="40" />
+            <input
+              type="text"
+              id="feedbackAuthor"
+              placeholder="작성자"
+              value="{{ current_user.username }}"
+              maxlength="40"
+            />
             <select id="feedbackCategory" class="select-input">
               <option value="불편함/버그">불편함 / 버그</option>
               <option value="기능 제안" selected>기능 제안</option>
@@ -164,7 +190,7 @@
             id="feedbackContent"
             class="feedback-textarea"
             rows="3"
-            placeholder="쓰면서 불편했던 점, 있으면 좋을 기능(예: 글꼴 크기 조절, 단축키 등)을 편하게 남겨 주세요!"
+            placeholder="쓰면서 불편했던 점, 있으면 좋을 기능을 편하게 남겨 주세요!"
             required
           ></textarea>
           <div class="feedback-submit-row">

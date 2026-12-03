@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from flask import Flask
 
 from config import Config
-from models import db, seed_initial_data
+from models import db, run_sqlite_migrations, seed_initial_data
 from routes.api import api_bp
 from routes.web import web_bp
 
@@ -27,6 +27,7 @@ def create_app(config_class: type[Config] = Config) -> Flask:
 
     with app.app_context():
         db.create_all()
+        run_sqlite_migrations()
         seed_initial_data()
 
     return app

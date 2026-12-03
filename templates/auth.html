@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>InkPulse — 로그인</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body class="auth-body">
+  <main class="auth-card">
+    <div class="auth-logo">
+      <div class="auth-logo-mark" aria-hidden="true">
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none">
+          <rect width="36" height="36" rx="10" fill="currentColor" opacity="0.14"/>
+          <path d="M18 7L25 18L18 29L11 18L18 7Z" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
+          <circle cx="18" cy="18" r="2.6" fill="currentColor"/>
+        </svg>
+      </div>
+      <h1>InkPulse</h1>
+      <p>웹소설·연재글 작가를 위한 개인화 집필 스튜디오</p>
+    </div>
+
+    <div class="auth-tabs" role="tablist">
+      <button type="button" id="tabLogin" class="auth-tab active">로그인</button>
+      <button type="button" id="tabRegister" class="auth-tab">회원가입</button>
+    </div>
+
+    <form id="authForm" class="auth-form">
+      <div class="auth-field">
+        <label for="usernameInput">아이디</label>
+        <input
+          type="text"
+          id="usernameInput"
+          placeholder="아이디를 입력하세요 (2자 이상)"
+          autocomplete="username"
+          required
+          minlength="2"
+          maxlength="40"
+        />
+      </div>
+
+      <div class="auth-field">
+        <label for="passwordInput">비밀번호</label>
+        <input
+          type="password"
+          id="passwordInput"
+          placeholder="비밀번호를 입력하세요 (4자 이상)"
+          autocomplete="current-password"
+          required
+          minlength="4"
+        />
+      </div>
+
+      <div id="authError" class="auth-error hidden"></div>
+
+      <button type="submit" id="authSubmitBtn" class="btn btn-primary auth-submit">
+        로그인
+      </button>
+    </form>
+
+    <p class="auth-hint">
+      가입 시 나만의 고유 토큰 기반 개인 작업 공간이 자동으로 생성되어 다른 사용자와 작품이 분리됩니다.
+    </p>
+  </main>
+
+  <script>
+    const savedTheme = localStorage.getItem("inkpulse-theme") || "light";
+    document.documentElement.setAttribute("data-theme", savedTheme);
+
+    let mode = "login";
+    const tabLogin = document.getElementById("tabLogin");
+    const tabRegister = document.getElementById("tabRegister");
+    const authForm = document.getElementById("authForm");
+    const usernameInput = document.getElementById("usernameInput");
+    const passwordInput = document.getElementById("passwordInput");
+    const authError = document.getElementById("authError");
+    const authSubmitBtn = document.getElementById("authSubmitBtn");
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      tabLogin.classList.toggle("active", mode === "login");
+      tabRegister.classList.toggle("active", mode === "register");
+      authSubmitBtn.textContent = mode === "login" ? "로그인" : "회원가입 후 내 작업실 열기";
+      passwordInput.autocomplete = mode === "login" ? "current-password" : "new-password";
+      authError.classList.add("hidden");
+    }
+
+    tabLogin.addEventListener("click", () => setMode("login"));
+    tabRegister.addEventListener("click", () => setMode("register"));
+
+    authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      authError.classList.add("hidden");
+      authSubmitBtn.disabled = true;
+
+      const endpoint = mode === "login" ? "/api/auth/login" : "/api/auth/register";
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: usernameInput.value.trim(),
+            password: passwordInput.value,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          authError.textContent = data.error || "요청을 처리하지 못했습니다.";
+          authError.classList.remove("hidden");
+          authSubmitBtn.disabled = false;
+          return;
+        }
+        window.location.href = data.workspace_url || "/";
+      } catch (err) {
+        authError.textContent = "서버와 연결할 수 없습니다.";
+        authError.classList.remove("hidden");
+        authSubmitBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

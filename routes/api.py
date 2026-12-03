@@ -1,31 +1,140 @@
-"""REST API blueprint for projects, episodes, platform presets, spellcheck, and schedules."""
+"""REST API blueprint with token-based user isolation, weekly schedules, spellcheck, and feedback."""
 
 from __future__ import annotations
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, session, url_for
 
-from models import Episode, Feedback, PlatformPreset, Project, db
+from models import (
+    Episode,
+    Feedback,
+    PlatformPreset,
+    Project,
+    User,
+    db,
+    seed_user_welcome_project,
+)
 from services.spellcheck_service import SpellCheckService
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 spellcheck_service = SpellCheckService()
 
 
-# --- Projects CRUD ---
+def _current_user() -> User | None:
+    uid = session.get("user_id")
+    sess_token = session.get("workspace_token")
+    if not uid or not sess_token:
+        return None
+    user = db.session.get(User, uid)
+    if user is None or user.workspace_token != sess_token:
+        return None
+    header_token = request.headers.get("X-Workspace-Token")
+    if header_token and header_token != user.workspace_token:
+        return None
+    return user
+
+
+def _require_user():
+    user = _current_user()
+    if user is None:
+        return None, (jsonify({"error": "로그인이 필요합니다."}), 401)
+    return user, None
+
+
+# --- Authentication & Personal Workspace Token ---
+
+
+@api_bp.route("/auth/register", methods=["POST"])
+def auth_register():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+
+    if len(username) < 2 or len(username) > 40:
+        return jsonify({"error": "아이디는 2자 이상 40자 이하로 입력해 주세요."}), 400
+    if len(password) < 4:
+        return jsonify({"error": "비밀번호는 4자 이상 입력해 주세요."}), 400
+    if User.query.filter_by(username=username).first():
+        return jsonify({"error": "이미 사용 중인 아이디입니다."}), 409
+
+    user = User(username=username)
+    user.set_password(password)
+    db.session.add(user)
+    db.session.commit()
+
+    seed_user_welcome_project(user)
+
+    session["user_id"] = user.id
+    session["workspace_token"] = user.workspace_token
+    return (
+        jsonify(
+            {
+                "user": user.to_dict(),
+                "workspace_url": url_for("web.workspace", token=user.workspace_token),
+            }
+        ),
+        201,
+    )
+
+
+@api_bp.route("/auth/login", methods=["POST"])
+def auth_login():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+
+    user = User.query.filter_by(username=username).first()
+    if user is None or not user.check_password(password):
+        return jsonify({"error": "아이디 또는 비밀번호가 올바르지 않습니다."}), 401
+
+    session["user_id"] = user.id
+    session["workspace_token"] = user.workspace_token
+    return jsonify(
+        {
+            "user": user.to_dict(),
+            "workspace_url": url_for("web.workspace", token=user.workspace_token),
+        }
+    )
+
+
+@api_bp.route("/auth/logout", methods=["POST"])
+def auth_logout():
+    session.clear()
+    return jsonify({"logged_out": True})
+
+
+@api_bp.route("/auth/me", methods=["GET"])
+def auth_me():
+    user, err = _require_user()
+    if err:
+        return err
+    return jsonify(user.to_dict())
+
+
+# --- Projects CRUD (Isolated per logged-in user) ---
 
 
 @api_bp.route("/projects", methods=["GET"])
 def list_projects():
-    projects = Project.query.order_by(Project.updated_at.desc(), Project.id.asc()).all()
+    user, err = _require_user()
+    if err:
+        return err
+    projects = (
+        Project.query.filter_by(user_id=user.id)
+        .order_by(Project.updated_at.desc(), Project.id.asc())
+        .all()
+    )
     return jsonify([p.to_dict(include_episodes=True) for p in projects])
 
 
 @api_bp.route("/projects", methods=["POST"])
 def create_project():
+    user, err = _require_user()
+    if err:
+        return err
+
     data = request.get_json(silent=True) or {}
-    title = str(data.get("title", "")).strip()
-    if not title:
-        return jsonify({"error": "작품 제목을 입력해 주세요."}), 400
+    existing_count = Project.query.filter_by(user_id=user.id).count()
+    title = str(data.get("title", "")).strip() or f"새 작품 {existing_count + 1}"
 
     default_platform_id = data.get("default_platform_id")
     if default_platform_id is None:
@@ -33,14 +142,16 @@ def create_project():
         default_platform_id = first_preset.id if first_preset else None
 
     project = Project(
+        user_id=user.id,
         title=title,
         description=str(data.get("description", "")).strip(),
         default_platform_id=default_platform_id,
+        schedule_days="",
+        schedule_time="",
     )
     db.session.add(project)
     db.session.flush()
 
-    # Create an initial Episode 1 so the author can start writing right away
     first_ep = Episode(
         project_id=project.id,
         episode_number=1,
@@ -55,7 +166,11 @@ def create_project():
 
 @api_bp.route("/projects/<int:project_id>", methods=["PUT"])
 def update_project(project_id: int):
-    project = db.session.get(Project, project_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    project = Project.query.filter_by(id=project_id, user_id=user.id).first()
     if project is None:
         return jsonify({"error": "작품을 찾을 수 없습니다."}), 404
 
@@ -69,6 +184,15 @@ def update_project(project_id: int):
         project.description = str(data["description"]).strip()
     if "default_platform_id" in data:
         project.default_platform_id = data["default_platform_id"]
+    if "schedule_days" in data:
+        raw_days = data["schedule_days"]
+        if isinstance(raw_days, list):
+            clean_days = sorted({int(d) for d in raw_days if str(d).isdigit() and 0 <= int(d) <= 6})
+            project.schedule_days = ",".join(str(d) for d in clean_days)
+        else:
+            project.schedule_days = str(raw_days or "").strip()
+    if "schedule_time" in data:
+        project.schedule_time = str(data["schedule_time"] or "").strip()[:5]
 
     db.session.commit()
     return jsonify(project.to_dict(include_episodes=True))
@@ -76,7 +200,11 @@ def update_project(project_id: int):
 
 @api_bp.route("/projects/<int:project_id>", methods=["DELETE"])
 def delete_project(project_id: int):
-    project = db.session.get(Project, project_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    project = Project.query.filter_by(id=project_id, user_id=user.id).first()
     if project is None:
         return jsonify({"error": "작품을 찾을 수 없습니다."}), 404
 
@@ -85,19 +213,21 @@ def delete_project(project_id: int):
     return jsonify({"deleted": True, "id": project_id})
 
 
-# --- Episodes CRUD ---
+# --- Episodes CRUD (Isolated via parent Project.user_id) ---
 
 
 @api_bp.route("/projects/<int:project_id>/episodes", methods=["POST"])
 def create_episode(project_id: int):
-    project = db.session.get(Project, project_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    project = Project.query.filter_by(id=project_id, user_id=user.id).first()
     if project is None:
         return jsonify({"error": "작품을 찾을 수 없습니다."}), 404
 
     data = request.get_json(silent=True) or {}
-    next_num = (
-        max((ep.episode_number for ep in project.episodes), default=0) + 1
-    )
+    next_num = max((ep.episode_number for ep in project.episodes), default=0) + 1
     episode_number = int(data.get("episode_number") or next_num)
     title = str(data.get("title", "")).strip() or f"{episode_number}화. 제목 없음"
 
@@ -113,9 +243,21 @@ def create_episode(project_id: int):
     return jsonify(episode.to_dict()), 201
 
 
+def _get_owned_episode(episode_id: int, user_id: int) -> Episode | None:
+    return (
+        Episode.query.join(Project, Episode.project_id == Project.id)
+        .filter(Episode.id == episode_id, Project.user_id == user_id)
+        .first()
+    )
+
+
 @api_bp.route("/episodes/<int:episode_id>", methods=["GET"])
 def get_episode(episode_id: int):
-    episode = db.session.get(Episode, episode_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    episode = _get_owned_episode(episode_id, user.id)
     if episode is None:
         return jsonify({"error": "회차를 찾을 수 없습니다."}), 404
     return jsonify(episode.to_dict())
@@ -123,7 +265,11 @@ def get_episode(episode_id: int):
 
 @api_bp.route("/episodes/<int:episode_id>", methods=["PUT"])
 def update_episode(episode_id: int):
-    episode = db.session.get(Episode, episode_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    episode = _get_owned_episode(episode_id, user.id)
     if episode is None:
         return jsonify({"error": "회차를 찾을 수 없습니다."}), 404
 
@@ -146,7 +292,11 @@ def update_episode(episode_id: int):
 
 @api_bp.route("/episodes/<int:episode_id>", methods=["DELETE"])
 def delete_episode(episode_id: int):
-    episode = db.session.get(Episode, episode_id)
+    user, err = _require_user()
+    if err:
+        return err
+
+    episode = _get_owned_episode(episode_id, user.id)
     if episode is None:
         return jsonify({"error": "회차를 찾을 수 없습니다."}), 404
 
@@ -166,6 +316,10 @@ def list_presets():
 
 @api_bp.route("/presets", methods=["POST"])
 def create_preset():
+    _, err = _require_user()
+    if err:
+        return err
+
     data = request.get_json(silent=True) or {}
     name = str(data.get("name", "")).strip()
     if not name:
@@ -195,6 +349,10 @@ def create_preset():
 
 @api_bp.route("/presets/<int:preset_id>", methods=["PUT"])
 def update_preset(preset_id: int):
+    _, err = _require_user()
+    if err:
+        return err
+
     preset = db.session.get(PlatformPreset, preset_id)
     if preset is None:
         return jsonify({"error": "프리셋을 찾을 수 없습니다."}), 404
@@ -224,6 +382,10 @@ def update_preset(preset_id: int):
 
 @api_bp.route("/presets/<int:preset_id>", methods=["DELETE"])
 def delete_preset(preset_id: int):
+    _, err = _require_user()
+    if err:
+        return err
+
     preset = db.session.get(PlatformPreset, preset_id)
     if preset is None:
         return jsonify({"error": "프리셋을 찾을 수 없습니다."}), 404
@@ -241,33 +403,57 @@ def delete_preset(preset_id: int):
 @api_bp.route("/spellcheck", methods=["POST"])
 def run_spellcheck():
     data = request.get_json(silent=True) or {}
-    text = str(data.get("text", ""))
-    result = spellcheck_service.inspect(text)
+    text_body = str(data.get("text", ""))
+    result = spellcheck_service.inspect(text_body)
     return jsonify(result)
 
 
-# --- Upcoming Upload Schedules ---
+# --- User Weekly & Episode Upload Schedules ---
 
 
 @api_bp.route("/schedules", methods=["GET"])
 def list_schedules():
+    user, err = _require_user()
+    if err:
+        return err
+
+    projects = Project.query.filter_by(user_id=user.id).all()
+    weekly = []
+    for p in projects:
+        days = [int(d) for d in (p.schedule_days or "").split(",") if d.strip().isdigit()]
+        if days and p.schedule_time:
+            weekly.append(
+                {
+                    "type": "weekly",
+                    "project_id": p.id,
+                    "project_title": p.title,
+                    "schedule_days": days,
+                    "schedule_time": p.schedule_time,
+                }
+            )
+
     episodes = (
-        Episode.query.filter(Episode.scheduled_at.isnot(None), Episode.scheduled_at != "")
+        Episode.query.join(Project, Episode.project_id == Project.id)
+        .filter(
+            Project.user_id == user.id,
+            Episode.scheduled_at.isnot(None),
+            Episode.scheduled_at != "",
+        )
         .order_by(Episode.scheduled_at.asc())
         .all()
     )
-    payload = []
-    for ep in episodes:
-        payload.append(
-            {
-                "episode_id": ep.id,
-                "project_id": ep.project_id,
-                "project_title": ep.project.title if ep.project else "",
-                "episode_title": ep.title,
-                "scheduled_at": ep.scheduled_at,
-            }
-        )
-    return jsonify(payload)
+    one_time = [
+        {
+            "type": "once",
+            "episode_id": ep.id,
+            "project_id": ep.project_id,
+            "project_title": ep.project.title if ep.project else "",
+            "episode_title": ep.title,
+            "scheduled_at": ep.scheduled_at,
+        }
+        for ep in episodes
+    ]
+    return jsonify({"weekly": weekly, "once": one_time})
 
 
 # --- User Feedback Collection CRUD ---
@@ -286,7 +472,9 @@ def create_feedback():
     if not content:
         return jsonify({"error": "피드백 내용을 입력해 주세요."}), 400
 
-    author = str(data.get("author", "")).strip() or "익명"
+    user = _current_user()
+    default_author = user.username if user else "익명"
+    author = str(data.get("author", "")).strip() or default_author
     category = str(data.get("category", "")).strip() or "기능 제안"
     episode_context = str(data.get("episode_context", "")).strip()[:150]
 

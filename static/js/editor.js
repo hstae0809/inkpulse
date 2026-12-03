@@ -1,12 +1,18 @@
-/* InkPulse Frontend Logic — Vanilla JS (Fetch API, Auto-Save, Spellcheck, Web Notification & Audio) */
+/* InkPulse Frontend Logic — Personal Workspace Token, Instant Inline Project CRUD, Weekly Schedule Alarms, Spellcheck v2 */
+
+const WORKSPACE_TOKEN = document.body.dataset.workspaceToken || "";
+const CURRENT_USERNAME = document.body.dataset.username || "";
+const DAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
 
 const state = {
   projects: [],
   presets: [],
-  schedules: [],
+  schedules: { weekly: [], once: [] },
   activeProjectId: null,
   activeEpisodeId: null,
   activePresetId: null,
+  collapsedProjects: new Set(),
+  editingProjectId: null,
   issues: [],
   isDirty: false,
   autoSaveTimer: null,
@@ -20,7 +26,8 @@ const els = {
   editorContainer: document.getElementById("editorContainer"),
   episodeTitleInput: document.getElementById("episodeTitleInput"),
   episodeContent: document.getElementById("episodeContent"),
-  scheduleInput: document.getElementById("scheduleInput"),
+  weekdayChips: document.getElementById("weekdayChips"),
+  scheduleTimeInput: document.getElementById("scheduleTimeInput"),
   clearScheduleBtn: document.getElementById("clearScheduleBtn"),
   saveNowBtn: document.getElementById("saveNowBtn"),
   saveStatus: document.getElementById("saveStatus"),
@@ -56,6 +63,7 @@ const els = {
   feedbackCountBadge: document.getElementById("feedbackCountBadge"),
   feedbackListContainer: document.getElementById("feedbackListContainer"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
+  logoutBtn: document.getElementById("logoutBtn"),
   toastContainer: document.getElementById("toastContainer"),
 };
 
@@ -63,9 +71,17 @@ const els = {
 
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Workspace-Token": WORKSPACE_TOKEN,
+      ...(options.headers || {}),
+    },
     ...options,
   });
+  if (res.status === 401) {
+    window.location.href = "/";
+    throw new Error("로그인이 필요합니다.");
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `요청 실패 (${res.status})`);
@@ -109,7 +125,7 @@ function playChime() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
-    const notes = [587.33, 880.0]; // D5 -> A5 gentle chime
+    const notes = [587.33, 880.0];
     notes.forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -139,7 +155,7 @@ function updateNotifyButton() {
   } else if (Notification.permission === "denied") {
     els.notifyPermBtn.textContent = "🔕 차단됨";
   } else {
-    els.notifyPermBtn.textContent = "🔔 알림 허용";
+    els.notifyPermBtn.textContent = "🔔 알림";
   }
 }
 
@@ -153,7 +169,7 @@ async function requestNotificationPermission() {
   if (perm === "granted") {
     playChime();
     new Notification("InkPulse 알림 활성화", {
-      body: "업로드 예약 10분 전과 정각에 알림을 보내드립니다.",
+      body: "연재 업로드 10분 전과 정각에 알림을 보내드립니다.",
     });
     showToast("브라우저 알림이 활성화되었습니다.");
   } else {
@@ -169,7 +185,7 @@ function triggerAlarm(title, body) {
   }
 }
 
-// --- Schedule Countdown & Alarm Loop ---
+// --- Weekly & One-time Schedule Countdown + Alarm Loop ---
 
 async function refreshSchedules() {
   try {
@@ -178,6 +194,39 @@ async function refreshSchedules() {
   } catch (err) {
     console.error("Failed to fetch schedules:", err);
   }
+}
+
+function computeNextWeeklyOccurrence(days, timeStr, nowDate) {
+  if (!days || days.length === 0 || !timeStr || !timeStr.includes(":")) return null;
+  const [hh, mm] = timeStr.split(":").map(Number);
+  if (Number.isNaN(hh) || Number.isNaN(mm)) return null;
+
+  // Convert JS getDay() (0=Sun..6=Sat) -> Python weekday (0=Mon..6=Sun)
+  const nowPyDay = (nowDate.getDay() + 6) % 7;
+  let bestDate = null;
+  let bestDay = 0;
+
+  for (const targetDay of days) {
+    let deltaDays = (targetDay - nowPyDay + 7) % 7;
+    const candidate = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() + deltaDays,
+      hh,
+      mm,
+      0,
+      0
+    );
+    // Keep within 60s past so exact-time alarm still triggers; otherwise roll to next week
+    if (candidate.getTime() < nowDate.getTime() - 55 * 1000) {
+      candidate.setDate(candidate.getDate() + 7);
+    }
+    if (!bestDate || candidate.getTime() < bestDate.getTime()) {
+      bestDate = candidate;
+      bestDay = targetDay;
+    }
+  }
+  return bestDate ? { date: bestDate, dayLabel: DAY_LABELS[bestDay], timeStr } : null;
 }
 
 function formatCountdown(ms) {
@@ -190,45 +239,99 @@ function formatCountdown(ms) {
 }
 
 function updateCountdownUI() {
-  const now = Date.now();
+  const now = new Date();
+  const nowMs = now.getTime();
   let nearest = null;
   let nearestDiff = Infinity;
 
-  for (const item of state.schedules) {
-    const targetMs = new Date(item.scheduled_at).getTime();
-    if (Number.isNaN(targetMs)) continue;
-    const diff = targetMs - now;
+  // 1) Weekly project schedules (Feedback #3)
+  for (const item of state.schedules.weekly || []) {
+    const nextOcc = computeNextWeeklyOccurrence(item.schedule_days, item.schedule_time, now);
+    if (!nextOcc) continue;
+    const targetMs = nextOcc.date.getTime();
+    const diff = targetMs - nowMs;
+    const occKey = `${item.project_id}:${targetMs}`;
 
-    // 10-minute prior alarm window
-    const key10 = `${item.episode_id}:${item.scheduled_at}:10m`;
-    if (diff > 0 && diff <= 10 * 60 * 1000 && !state.firedAlarms.has(key10)) {
-      state.firedAlarms.add(key10);
+    if (diff > 0 && diff <= 10 * 60 * 1000 && !state.firedAlarms.has(`${occKey}:10m`)) {
+      state.firedAlarms.add(`${occKey}:10m`);
       triggerAlarm(
         "업로드 10분 전 알림",
-        `[${item.project_title}] ${item.episode_title} 업로드까지 10분 남았습니다.`
+        `[${item.project_title}] ${nextOcc.dayLabel}요일 ${nextOcc.timeStr} 업로드까지 10분 남았습니다.`
       );
     }
-
-    // Exact-time alarm window (within 60s of scheduled time)
-    const key0 = `${item.episode_id}:${item.scheduled_at}:0m`;
-    if (diff <= 0 && diff > -60 * 1000 && !state.firedAlarms.has(key0)) {
-      state.firedAlarms.add(key0);
+    if (diff <= 0 && diff > -55 * 1000 && !state.firedAlarms.has(`${occKey}:0m`)) {
+      state.firedAlarms.add(`${occKey}:0m`);
       triggerAlarm(
-        "업로드 예정 시각 도달!",
-        `[${item.project_title}] ${item.episode_title} 업로드 시간입니다.`
+        "연재 업로드 시간!",
+        `[${item.project_title}] ${nextOcc.dayLabel}요일 ${nextOcc.timeStr} 업로드 시각입니다.`
       );
     }
 
     if (diff > 0 && diff < nearestDiff) {
       nearestDiff = diff;
-      nearest = item;
+      nearest = {
+        label: `${item.project_title} (${nextOcc.dayLabel} ${nextOcc.timeStr})`,
+        diff,
+      };
+    }
+  }
+
+  // 2) Legacy one-time schedules if any
+  for (const item of state.schedules.once || []) {
+    const targetMs = new Date(item.scheduled_at).getTime();
+    if (Number.isNaN(targetMs)) continue;
+    const diff = targetMs - nowMs;
+    if (diff > 0 && diff < nearestDiff) {
+      nearestDiff = diff;
+      nearest = { label: item.episode_title, diff };
     }
   }
 
   if (!nearest) {
     els.countdownText.textContent = "예약된 업로드 없음";
   } else {
-    els.countdownText.textContent = `${nearest.episode_title} · ${formatCountdown(nearestDiff)}`;
+    els.countdownText.textContent = `${nearest.label} · ${formatCountdown(nearest.diff)}`;
+  }
+}
+
+function renderActiveProjectScheduleBar() {
+  const proj = state.projects.find((p) => p.id === state.activeProjectId);
+  const selectedDays = new Set(proj ? proj.schedule_days || [] : []);
+  const timeVal = proj && proj.schedule_time ? proj.schedule_time : "21:00";
+
+  els.weekdayChips.querySelectorAll(".day-chip").forEach((btn) => {
+    const d = Number(btn.dataset.day);
+    btn.classList.toggle("selected", selectedDays.has(d));
+  });
+  els.scheduleTimeInput.value = timeVal;
+}
+
+async function saveActiveProjectSchedule(daysArray, timeStr) {
+  if (!state.activeProjectId) return;
+  try {
+    const updated = await apiFetch(`/api/projects/${state.activeProjectId}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        schedule_days: daysArray,
+        schedule_time: daysArray.length > 0 ? timeStr : "",
+      }),
+    });
+    const proj = state.projects.find((p) => p.id === updated.id);
+    if (proj) {
+      proj.schedule_days = updated.schedule_days;
+      proj.schedule_time = updated.schedule_time;
+    }
+    renderActiveProjectScheduleBar();
+    renderSidebar();
+    await refreshSchedules();
+    if (daysArray.length > 0) {
+      const label = daysArray.map((d) => DAY_LABELS[d]).join("·");
+      showToast(`연재 예약 저장: 매주 ${label} ${timeStr}`);
+    } else {
+      showToast("연재 예약이 해제되었습니다.");
+    }
+  } catch (err) {
+    showToast(err.message);
   }
 }
 
@@ -342,10 +445,13 @@ function renderPresetModalList() {
   }
 }
 
-// --- Projects & Episodes CRUD ---
+// --- Projects & Episodes CRUD (Feedback #2: Instant Create + Inline Rename + Accordion) ---
 
-async function loadProjects(selectEpisodeId = null) {
+async function loadProjects(selectEpisodeId = null, editProjectId = null) {
   state.projects = await apiFetch("/api/projects");
+  if (editProjectId !== null) {
+    state.editingProjectId = editProjectId;
+  }
   renderSidebar();
 
   if (selectEpisodeId) {
@@ -357,39 +463,120 @@ async function loadProjects(selectEpisodeId = null) {
     const exists = state.projects.some((p) =>
       p.episodes.some((ep) => ep.id === state.activeEpisodeId)
     );
-    if (exists) return;
+    if (exists) {
+      renderActiveProjectScheduleBar();
+      return;
+    }
   }
 
-  // Auto-select first available episode
   const firstProj = state.projects.find((p) => p.episodes.length > 0);
   if (firstProj) {
     await selectEpisode(firstProj.episodes[0].id);
   } else {
     state.activeEpisodeId = null;
+    state.activeProjectId = null;
     els.editorContainer.classList.add("hidden");
     els.emptyState.classList.remove("hidden");
+  }
+}
+
+async function commitProjectRename(proj, newTitle) {
+  state.editingProjectId = null;
+  const trimmed = newTitle.trim();
+  if (!trimmed || trimmed === proj.title) {
+    renderSidebar();
+    return;
+  }
+  try {
+    await apiFetch(`/api/projects/${proj.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ title: trimmed }),
+    });
+    proj.title = trimmed;
+    renderSidebar();
+    await refreshSchedules();
+    showToast("작품 제목이 수정되었습니다.");
+  } catch (err) {
+    showToast(err.message);
+    renderSidebar();
   }
 }
 
 function renderSidebar() {
   els.projectList.innerHTML = "";
   for (const proj of state.projects) {
+    const isCollapsed = state.collapsedProjects.has(proj.id);
+    const isEditing = state.editingProjectId === proj.id;
+
     const card = document.createElement("div");
     card.className = "project-card";
 
     const header = document.createElement("div");
     header.className = "project-card-header";
-    header.innerHTML = `
-      <span class="project-title" title="${escapeHtml(proj.title)}">${escapeHtml(proj.title)}</span>
-      <div class="project-actions">
-        <button class="icon-btn add-ep-btn" title="새 회차 추가">＋</button>
-        <button class="icon-btn rename-proj-btn" title="작품명 수정">✎</button>
-        <button class="icon-btn del-proj-btn" title="작품 삭제">🗑</button>
-      </div>
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "icon-btn";
+    toggleBtn.textContent = isCollapsed ? "▸" : "▾";
+    toggleBtn.title = isCollapsed ? "펼치기" : "접기";
+    toggleBtn.addEventListener("click", () => {
+      if (state.collapsedProjects.has(proj.id)) {
+        state.collapsedProjects.delete(proj.id);
+      } else {
+        state.collapsedProjects.add(proj.id);
+      }
+      renderSidebar();
+    });
+    header.appendChild(toggleBtn);
+
+    if (isEditing) {
+      const titleInput = document.createElement("input");
+      titleInput.type = "text";
+      titleInput.className = "project-title-input";
+      titleInput.value = proj.title;
+      titleInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitProjectRename(proj, titleInput.value);
+        } else if (e.key === "Escape") {
+          state.editingProjectId = null;
+          renderSidebar();
+        }
+      });
+      titleInput.addEventListener("blur", () => {
+        if (state.editingProjectId === proj.id) {
+          commitProjectRename(proj, titleInput.value);
+        }
+      });
+      header.appendChild(titleInput);
+      setTimeout(() => {
+        titleInput.focus();
+        titleInput.select();
+      }, 0);
+    } else {
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "project-title";
+      const schedTag =
+        proj.schedule_days && proj.schedule_days.length > 0 && proj.schedule_time ? "⏰ " : "";
+      titleSpan.textContent = `${schedTag}${proj.title}`;
+      titleSpan.title = "클릭해서 작품명 바로 수정";
+      titleSpan.addEventListener("click", () => {
+        state.editingProjectId = proj.id;
+        renderSidebar();
+      });
+      header.appendChild(titleSpan);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "project-actions";
+    actions.innerHTML = `
+      <button class="icon-btn add-ep-btn" title="새 회차 추가">＋</button>
+      <button class="icon-btn rename-proj-btn" title="작품명 수정">✎</button>
+      <button class="icon-btn del-proj-btn" title="작품 삭제">🗑</button>
     `;
 
-    header.querySelector(".add-ep-btn").addEventListener("click", async () => {
+    actions.querySelector(".add-ep-btn").addEventListener("click", async () => {
       try {
+        state.collapsedProjects.delete(proj.id);
         const ep = await apiFetch(`/api/projects/${proj.id}/episodes`, {
           method: "POST",
           body: JSON.stringify({}),
@@ -401,21 +588,12 @@ function renderSidebar() {
       }
     });
 
-    header.querySelector(".rename-proj-btn").addEventListener("click", async () => {
-      const nextTitle = prompt("새 작품 제목을 입력하세요:", proj.title);
-      if (!nextTitle || !nextTitle.trim()) return;
-      try {
-        await apiFetch(`/api/projects/${proj.id}`, {
-          method: "PUT",
-          body: JSON.stringify({ title: nextTitle.trim() }),
-        });
-        await loadProjects();
-      } catch (err) {
-        showToast(err.message);
-      }
+    actions.querySelector(".rename-proj-btn").addEventListener("click", () => {
+      state.editingProjectId = proj.id;
+      renderSidebar();
     });
 
-    header.querySelector(".del-proj-btn").addEventListener("click", async () => {
+    actions.querySelector(".del-proj-btn").addEventListener("click", async () => {
       if (!confirm(`'${proj.title}' 작품과 모든 회차를 삭제할까요?`)) return;
       try {
         await apiFetch(`/api/projects/${proj.id}`, { method: "DELETE" });
@@ -431,46 +609,49 @@ function renderSidebar() {
       }
     });
 
-    const epList = document.createElement("div");
-    epList.className = "episode-list";
+    header.appendChild(actions);
+    card.appendChild(header);
 
-    for (const ep of proj.episodes) {
-      const item = document.createElement("div");
-      item.className = `episode-item ${ep.id === state.activeEpisodeId ? "active" : ""}`;
-      const schedIcon = ep.scheduled_at ? "⏰ " : "";
-      item.innerHTML = `
-        <span class="episode-item-title">${schedIcon}${escapeHtml(ep.title)}</span>
-        <span class="episode-meta">${ep.char_count.toLocaleString()}자</span>
-        <button class="icon-btn del-ep-btn" title="회차 삭제">✕</button>
-      `;
+    if (!isCollapsed) {
+      const epList = document.createElement("div");
+      epList.className = "episode-list";
 
-      item.addEventListener("click", async (e) => {
-        if (e.target.closest(".del-ep-btn")) return;
-        if (state.isDirty && state.activeEpisodeId) {
-          await saveCurrentEpisode(true);
-        }
-        await selectEpisode(ep.id);
-      });
+      for (const ep of proj.episodes) {
+        const item = document.createElement("div");
+        item.className = `episode-item ${ep.id === state.activeEpisodeId ? "active" : ""}`;
+        item.innerHTML = `
+          <span class="episode-item-title">${escapeHtml(ep.title)}</span>
+          <span class="episode-meta">${ep.char_count.toLocaleString()}자</span>
+          <button class="icon-btn del-ep-btn" title="회차 삭제">✕</button>
+        `;
 
-      item.querySelector(".del-ep-btn").addEventListener("click", async (e) => {
-        e.stopPropagation();
-        if (!confirm(`'${ep.title}' 회차를 삭제할까요?`)) return;
-        try {
-          await apiFetch(`/api/episodes/${ep.id}`, { method: "DELETE" });
-          if (state.activeEpisodeId === ep.id) state.activeEpisodeId = null;
-          await loadProjects();
-          await refreshSchedules();
-          showToast("회차가 삭제되었습니다.");
-        } catch (err) {
-          showToast(err.message);
-        }
-      });
+        item.addEventListener("click", async (e) => {
+          if (e.target.closest(".del-ep-btn")) return;
+          if (state.isDirty && state.activeEpisodeId) {
+            await saveCurrentEpisode(true);
+          }
+          await selectEpisode(ep.id);
+        });
 
-      epList.appendChild(item);
+        item.querySelector(".del-ep-btn").addEventListener("click", async (e) => {
+          e.stopPropagation();
+          if (!confirm(`'${ep.title}' 회차를 삭제할까요?`)) return;
+          try {
+            await apiFetch(`/api/episodes/${ep.id}`, { method: "DELETE" });
+            if (state.activeEpisodeId === ep.id) state.activeEpisodeId = null;
+            await loadProjects();
+            showToast("회차가 삭제되었습니다.");
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+
+        epList.appendChild(item);
+      }
+
+      card.appendChild(epList);
     }
 
-    card.appendChild(header);
-    card.appendChild(epList);
     els.projectList.appendChild(card);
   }
 }
@@ -491,12 +672,12 @@ async function selectEpisode(episodeId) {
   els.editorContainer.classList.remove("hidden");
   els.episodeTitleInput.value = ep.title || "";
   els.episodeContent.value = ep.content || "";
-  els.scheduleInput.value = ep.scheduled_at || "";
   els.saveStatus.textContent = "저장됨";
 
   state.issues = [];
   renderSpellcheckIssues();
   updateLiveStats();
+  renderActiveProjectScheduleBar();
   renderSidebar();
 }
 
@@ -523,24 +704,20 @@ async function saveCurrentEpisode(isAuto = false) {
       body: JSON.stringify({
         title: els.episodeTitleInput.value.trim() || "제목 없음",
         content: els.episodeContent.value,
-        scheduled_at: els.scheduleInput.value || null,
       }),
     });
     state.isDirty = false;
     const nowStr = new Date().toLocaleTimeString("ko-KR", { hour12: false });
     els.saveStatus.textContent = isAuto ? `자동 저장됨 (${nowStr})` : `저장됨 (${nowStr})`;
 
-    // Update sidebar summary without reloading editor text
     for (const proj of state.projects) {
       const ep = proj.episodes.find((e) => e.id === updated.id);
       if (ep) {
         ep.title = updated.title;
         ep.char_count = updated.char_count;
-        ep.scheduled_at = updated.scheduled_at;
       }
     }
     renderSidebar();
-    await refreshSchedules();
     if (!isAuto) showToast("저장되었습니다.");
   } catch (err) {
     els.saveStatus.textContent = "저장 실패";
@@ -556,25 +733,38 @@ async function runSpellcheck() {
     state.issues = [];
     els.spellSummary.textContent = "검사할 본문이 비어 있습니다.";
     renderSpellcheckIssues();
+    showToast("검사할 내용을 먼저 입력해 주세요.");
     return;
   }
 
+  els.runSpellcheckBtn.disabled = true;
+  els.runSpellcheckBtn.textContent = "검사 중...";
   els.spellSummary.textContent = "맞춤법 및 문체를 검사하는 중...";
+
   try {
     const result = await apiFetch("/api/spellcheck", {
       method: "POST",
       body: JSON.stringify({ text }),
     });
     state.issues = result.issues || [];
-    els.spellProviderBadge.textContent = result.provider || "rule-based-ko-v1";
+    els.spellProviderBadge.textContent = result.provider || "rule-based-ko-v2";
+    const timeStr = new Date().toLocaleTimeString("ko-KR", { hour12: false });
     els.spellSummary.textContent =
       state.issues.length === 0
-        ? "발견된 맞춤법·문체 오류가 없습니다! 🎉"
-        : `총 ${state.issues.length}건의 수정 제안이 발견되었습니다.`;
+        ? `[${timeStr}] 발견된 맞춤법·문체 오류가 없습니다! 🎉`
+        : `[${timeStr}] 총 ${state.issues.length}건의 수정 제안이 발견되었습니다.`;
     renderSpellcheckIssues();
+    showToast(
+      state.issues.length === 0
+        ? "맞춤법 검사 완료: 오류 없음"
+        : `맞춤법 검사 완료: ${state.issues.length}건 발견`
+    );
   } catch (err) {
-    els.spellSummary.textContent = "검사 중 오류가 발생했습니다.";
+    els.spellSummary.textContent = `검사 중 오류: ${err.message}`;
     showToast(err.message);
+  } finally {
+    els.runSpellcheckBtn.disabled = false;
+    els.runSpellcheckBtn.textContent = "검사 실행";
   }
 }
 
@@ -630,13 +820,12 @@ function renderSpellcheckIssues() {
 async function applyAllFixes() {
   if (state.issues.length === 0) return;
   let text = els.episodeContent.value;
-  // Apply from end to start so character offsets never shift earlier matches
   const sortedDesc = [...state.issues].sort((a, b) => b.start - a.start);
   let lastAppliedStart = Infinity;
   let count = 0;
 
   for (const issue of sortedDesc) {
-    if (issue.end > lastAppliedStart) continue; // skip overlapping match
+    if (issue.end > lastAppliedStart) continue;
     if (text.slice(issue.start, issue.end) === issue.original) {
       text = text.slice(0, issue.start) + issue.suggestion + text.slice(issue.end);
       lastAppliedStart = issue.start;
@@ -649,110 +838,6 @@ async function applyAllFixes() {
   scheduleAutoSave();
   await runSpellcheck();
   showToast(`총 ${count}건의 수정 제안을 일괄 적용했습니다.`);
-}
-
-// --- Event Listeners ---
-
-function bindEvents() {
-  els.episodeContent.addEventListener("input", () => {
-    updateLiveStats();
-    scheduleAutoSave();
-  });
-
-  els.episodeTitleInput.addEventListener("input", scheduleAutoSave);
-  els.scheduleInput.addEventListener("change", () => saveCurrentEpisode(false));
-  els.clearScheduleBtn.addEventListener("click", () => {
-    els.scheduleInput.value = "";
-    saveCurrentEpisode(false);
-  });
-  els.saveNowBtn.addEventListener("click", () => saveCurrentEpisode(false));
-
-  document.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      saveCurrentEpisode(false);
-    }
-  });
-
-  els.newProjectBtn.addEventListener("click", async () => {
-    const title = prompt("새 작품 제목을 입력하세요:");
-    if (!title || !title.trim()) return;
-    try {
-      const proj = await apiFetch("/api/projects", {
-        method: "POST",
-        body: JSON.stringify({
-          title: title.trim(),
-          default_platform_id: state.activePresetId,
-        }),
-      });
-      await loadProjects(proj.episodes[0]?.id || null);
-      showToast(`'${proj.title}' 작품이 생성되었습니다.`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  els.platformSelect.addEventListener("change", async () => {
-    state.activePresetId = Number(els.platformSelect.value);
-    updateLiveStats();
-    if (state.activeProjectId) {
-      await apiFetch(`/api/projects/${state.activeProjectId}`, {
-        method: "PUT",
-        body: JSON.stringify({ default_platform_id: state.activePresetId }),
-      }).catch(() => {});
-    }
-  });
-
-  els.openPresetModalBtn.addEventListener("click", () => {
-    renderPresetModalList();
-    els.presetModal.classList.remove("hidden");
-  });
-  els.closePresetModalBtn.addEventListener("click", () => {
-    els.presetModal.classList.add("hidden");
-  });
-  els.presetModal.addEventListener("click", (e) => {
-    if (e.target === els.presetModal) els.presetModal.classList.add("hidden");
-  });
-
-  els.addPresetForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      await apiFetch("/api/presets", {
-        method: "POST",
-        body: JSON.stringify({
-          name: els.newPresetName.value.trim(),
-          min_chars: Number(els.newPresetMin.value),
-          recommended_chars: Number(els.newPresetRec.value),
-        }),
-      });
-      els.newPresetName.value = "";
-      await loadPresets();
-      showToast("새 플랫폼 프리셋이 추가되었습니다.");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  els.runSpellcheckBtn.addEventListener("click", runSpellcheck);
-  els.applyAllFixesBtn.addEventListener("click", applyAllFixes);
-  els.notifyPermBtn.addEventListener("click", requestNotificationPermission);
-
-  els.openFeedbackModalBtn.addEventListener("click", async () => {
-    els.feedbackModal.classList.remove("hidden");
-    await loadFeedbacks();
-  });
-  els.closeFeedbackModalBtn.addEventListener("click", () => {
-    els.feedbackModal.classList.add("hidden");
-  });
-  els.feedbackModal.addEventListener("click", (e) => {
-    if (e.target === els.feedbackModal) els.feedbackModal.classList.add("hidden");
-  });
-  els.feedbackForm.addEventListener("submit", submitFeedback);
-
-  els.themeToggleBtn.addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") || "light";
-    applyTheme(cur === "dark" ? "light" : "dark");
-  });
 }
 
 // --- User Feedback Collection ---
@@ -832,7 +917,7 @@ async function submitFeedback(e) {
     await apiFetch("/api/feedbacks", {
       method: "POST",
       body: JSON.stringify({
-        author: els.feedbackAuthor.value.trim() || "익명",
+        author: els.feedbackAuthor.value.trim() || CURRENT_USERNAME || "익명",
         category: els.feedbackCategory.value,
         content,
         episode_context: els.episodeTitleInput.value.trim() || "",
@@ -844,6 +929,140 @@ async function submitFeedback(e) {
   } catch (err) {
     showToast(err.message);
   }
+}
+
+// --- Event Listeners ---
+
+function bindEvents() {
+  els.episodeContent.addEventListener("input", () => {
+    updateLiveStats();
+    scheduleAutoSave();
+  });
+
+  els.episodeTitleInput.addEventListener("input", scheduleAutoSave);
+  els.saveNowBtn.addEventListener("click", () => saveCurrentEpisode(false));
+
+  // Weekly schedule weekday toggle & time picker (Feedback #3)
+  els.weekdayChips.querySelectorAll(".day-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const proj = state.projects.find((p) => p.id === state.activeProjectId);
+      if (!proj) return;
+      const d = Number(btn.dataset.day);
+      const nextDays = new Set(proj.schedule_days || []);
+      if (nextDays.has(d)) {
+        nextDays.delete(d);
+      } else {
+        nextDays.add(d);
+      }
+      const sorted = [...nextDays].sort((a, b) => a - b);
+      const timeVal = els.scheduleTimeInput.value || "21:00";
+      saveActiveProjectSchedule(sorted, timeVal);
+    });
+  });
+
+  els.scheduleTimeInput.addEventListener("change", () => {
+    const proj = state.projects.find((p) => p.id === state.activeProjectId);
+    if (!proj) return;
+    const days = proj.schedule_days && proj.schedule_days.length > 0 ? proj.schedule_days : [0];
+    saveActiveProjectSchedule(days, els.scheduleTimeInput.value || "21:00");
+  });
+
+  els.clearScheduleBtn.addEventListener("click", () => {
+    saveActiveProjectSchedule([], "");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveCurrentEpisode(false);
+    }
+  });
+
+  // Feedback #2: Instant project creation (no window.prompt popup!) + inline rename focus
+  els.newProjectBtn.addEventListener("click", async () => {
+    try {
+      const proj = await apiFetch("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          default_platform_id: state.activePresetId,
+        }),
+      });
+      await loadProjects(proj.episodes[0]?.id || null, proj.id);
+      showToast("새 작품이 생성되었습니다. 이름을 바로 입력해 보세요!");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  els.platformSelect.addEventListener("change", async () => {
+    state.activePresetId = Number(els.platformSelect.value);
+    updateLiveStats();
+    if (state.activeProjectId) {
+      await apiFetch(`/api/projects/${state.activeProjectId}`, {
+        method: "PUT",
+        body: JSON.stringify({ default_platform_id: state.activePresetId }),
+      }).catch(() => {});
+    }
+  });
+
+  els.openPresetModalBtn.addEventListener("click", () => {
+    renderPresetModalList();
+    els.presetModal.classList.remove("hidden");
+  });
+  els.closePresetModalBtn.addEventListener("click", () => {
+    els.presetModal.classList.add("hidden");
+  });
+  els.presetModal.addEventListener("click", (e) => {
+    if (e.target === els.presetModal) els.presetModal.classList.add("hidden");
+  });
+
+  els.addPresetForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/presets", {
+        method: "POST",
+        body: JSON.stringify({
+          name: els.newPresetName.value.trim(),
+          min_chars: Number(els.newPresetMin.value),
+          recommended_chars: Number(els.newPresetRec.value),
+        }),
+      });
+      els.newPresetName.value = "";
+      await loadPresets();
+      showToast("새 플랫폼 프리셋이 추가되었습니다.");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  els.runSpellcheckBtn.addEventListener("click", runSpellcheck);
+  els.applyAllFixesBtn.addEventListener("click", applyAllFixes);
+  els.notifyPermBtn.addEventListener("click", requestNotificationPermission);
+
+  els.openFeedbackModalBtn.addEventListener("click", async () => {
+    els.feedbackModal.classList.remove("hidden");
+    await loadFeedbacks();
+  });
+  els.closeFeedbackModalBtn.addEventListener("click", () => {
+    els.feedbackModal.classList.add("hidden");
+  });
+  els.feedbackModal.addEventListener("click", (e) => {
+    if (e.target === els.feedbackModal) els.feedbackModal.classList.add("hidden");
+  });
+  els.feedbackForm.addEventListener("submit", submitFeedback);
+
+  els.themeToggleBtn.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    applyTheme(cur === "dark" ? "light" : "dark");
+  });
+
+  els.logoutBtn.addEventListener("click", async () => {
+    if (state.isDirty && state.activeEpisodeId) {
+      await saveCurrentEpisode(true);
+    }
+    await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    window.location.href = "/";
+  });
 }
 
 // --- Bootstrap ---
