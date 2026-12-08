@@ -65,6 +65,18 @@ const els = {
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   logoutBtn: document.getElementById("logoutBtn"),
   toastContainer: document.getElementById("toastContainer"),
+  sidebarPane: document.getElementById("sidebarPane"),
+  inspectorPane: document.getElementById("inspectorPane"),
+  drawerBackdrop: document.getElementById("drawerBackdrop"),
+  toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
+  closeSidebarBtn: document.getElementById("closeSidebarBtn"),
+  toggleInspectorBtn: document.getElementById("toggleInspectorBtn"),
+  closeInspectorBtn: document.getElementById("closeInspectorBtn"),
+  toggleMobileMenuBtn: document.getElementById("toggleMobileMenuBtn"),
+  topbarCollapsible: document.getElementById("topbarCollapsible"),
+  scheduleBar: document.getElementById("scheduleBar"),
+  toggleScheduleBarBtn: document.getElementById("toggleScheduleBarBtn"),
+  scheduleSummaryText: document.getElementById("scheduleSummaryText"),
 };
 
 // --- Utilities ---
@@ -103,6 +115,51 @@ function escapeHtml(str) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+// --- Mobile Drawers & Responsive Controls ---
+
+function isMobileDrawerViewport() {
+  return window.matchMedia("(max-width: 1024px)").matches;
+}
+
+function closeAllDrawers() {
+  if (els.sidebarPane) els.sidebarPane.classList.remove("drawer-open");
+  if (els.inspectorPane) els.inspectorPane.classList.remove("drawer-open");
+  if (els.topbarCollapsible) els.topbarCollapsible.classList.remove("menu-open");
+  if (els.toggleMobileMenuBtn) els.toggleMobileMenuBtn.setAttribute("aria-expanded", "false");
+  if (els.drawerBackdrop) els.drawerBackdrop.classList.add("hidden");
+}
+
+function toggleSidebarDrawer() {
+  if (!els.sidebarPane) return;
+  const willOpen = !els.sidebarPane.classList.contains("drawer-open");
+  closeAllDrawers();
+  if (willOpen) {
+    els.sidebarPane.classList.add("drawer-open");
+    if (els.drawerBackdrop) els.drawerBackdrop.classList.remove("hidden");
+  }
+}
+
+function toggleInspectorDrawer() {
+  if (!els.inspectorPane) return;
+  const willOpen = !els.inspectorPane.classList.contains("drawer-open");
+  closeAllDrawers();
+  if (willOpen) {
+    els.inspectorPane.classList.add("drawer-open");
+    if (els.drawerBackdrop) els.drawerBackdrop.classList.remove("hidden");
+  }
+}
+
+function toggleMobileMenu() {
+  if (!els.topbarCollapsible) return;
+  const willOpen = !els.topbarCollapsible.classList.contains("menu-open");
+  closeAllDrawers();
+  if (willOpen) {
+    els.topbarCollapsible.classList.add("menu-open");
+    if (els.toggleMobileMenuBtn) els.toggleMobileMenuBtn.setAttribute("aria-expanded", "true");
+    if (els.drawerBackdrop) els.drawerBackdrop.classList.remove("hidden");
+  }
 }
 
 // --- Dark Mode ---
@@ -304,6 +361,18 @@ function renderActiveProjectScheduleBar() {
     btn.classList.toggle("selected", selectedDays.has(d));
   });
   els.scheduleTimeInput.value = timeVal;
+
+  if (els.scheduleSummaryText) {
+    if (selectedDays.size > 0) {
+      const label = [...selectedDays]
+        .sort((a, b) => a - b)
+        .map((d) => DAY_LABELS[d])
+        .join("·");
+      els.scheduleSummaryText.textContent = `⏰ 연재 예약 · 매주 ${label} ${timeVal}`;
+    } else {
+      els.scheduleSummaryText.textContent = "⏰ 연재 예약 (미설정)";
+    }
+  }
 }
 
 async function saveActiveProjectSchedule(daysArray, timeStr) {
@@ -582,6 +651,7 @@ function renderSidebar() {
           body: JSON.stringify({}),
         });
         await loadProjects(ep.id);
+        if (isMobileDrawerViewport()) closeAllDrawers();
         showToast("새 회차가 추가되었습니다.");
       } catch (err) {
         showToast(err.message);
@@ -631,6 +701,7 @@ function renderSidebar() {
             await saveCurrentEpisode(true);
           }
           await selectEpisode(ep.id);
+          if (isMobileDrawerViewport()) closeAllDrawers();
         });
 
         item.querySelector(".del-ep-btn").addEventListener("click", async (e) => {
@@ -794,6 +865,7 @@ function renderSpellcheckIssues() {
     `;
 
     card.querySelector(".locate-btn").addEventListener("click", () => {
+      if (isMobileDrawerViewport()) closeAllDrawers();
       els.episodeContent.focus();
       els.episodeContent.setSelectionRange(issue.start, issue.end);
     });
@@ -975,7 +1047,37 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       saveCurrentEpisode(false);
+    } else if (e.key === "Escape") {
+      closeAllDrawers();
     }
+  });
+
+  if (els.toggleSidebarBtn) {
+    els.toggleSidebarBtn.addEventListener("click", toggleSidebarDrawer);
+  }
+  if (els.closeSidebarBtn) {
+    els.closeSidebarBtn.addEventListener("click", closeAllDrawers);
+  }
+  if (els.toggleInspectorBtn) {
+    els.toggleInspectorBtn.addEventListener("click", toggleInspectorDrawer);
+  }
+  if (els.closeInspectorBtn) {
+    els.closeInspectorBtn.addEventListener("click", closeAllDrawers);
+  }
+  if (els.toggleMobileMenuBtn) {
+    els.toggleMobileMenuBtn.addEventListener("click", toggleMobileMenu);
+  }
+  if (els.drawerBackdrop) {
+    els.drawerBackdrop.addEventListener("click", closeAllDrawers);
+  }
+  if (els.toggleScheduleBarBtn && els.scheduleBar) {
+    els.toggleScheduleBarBtn.addEventListener("click", () => {
+      const expanded = els.scheduleBar.classList.toggle("expanded");
+      els.toggleScheduleBarBtn.setAttribute("aria-expanded", String(expanded));
+    });
+  }
+  window.addEventListener("resize", () => {
+    if (!isMobileDrawerViewport()) closeAllDrawers();
   });
 
   // Feedback #2: Instant project creation (no window.prompt popup!) + inline rename focus
@@ -1006,6 +1108,7 @@ function bindEvents() {
   });
 
   els.openPresetModalBtn.addEventListener("click", () => {
+    closeAllDrawers();
     renderPresetModalList();
     els.presetModal.classList.remove("hidden");
   });
@@ -1040,6 +1143,7 @@ function bindEvents() {
   els.notifyPermBtn.addEventListener("click", requestNotificationPermission);
 
   els.openFeedbackModalBtn.addEventListener("click", async () => {
+    closeAllDrawers();
     els.feedbackModal.classList.remove("hidden");
     await loadFeedbacks();
   });
