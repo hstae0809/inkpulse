@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 
 from flask import Blueprint, jsonify, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from models import (
     Episode,
@@ -23,6 +24,7 @@ from services.spellcheck_service import AISecurityGuard, SpellCheckService
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 spellcheck_service = SpellCheckService()
+_DUMMY_PASSWORD_HASH = generate_password_hash("inkpulse-dummy-timing-guard")
 
 # In-memory brute-force protection:
 # - Per-account: max 5 failed login attempts per 5 minutes (prevents X-Forwarded-For spoofing bypass)
@@ -153,6 +155,7 @@ def auth_register():
     seed_user_welcome_project(user)
 
     session.clear()
+    session.permanent = True
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token
     return (
@@ -186,12 +189,18 @@ def auth_login():
         return res
 
     user = User.query.filter_by(username=username).first()
-    if user is None or not user.check_password(password):
+    if user is None:
+        # Constant-time dummy hash check to prevent username enumeration via timing
+        check_password_hash(_DUMMY_PASSWORD_HASH, password)
+        _record_login_failure(ip, username)
+        return jsonify({"error": "아이디 또는 비밀번호가 올바르지 않습니다."}), 401
+    if not user.check_password(password):
         _record_login_failure(ip, username)
         return jsonify({"error": "아이디 또는 비밀번호가 올바르지 않습니다."}), 401
 
     _clear_login_failures(ip, username)
     session.clear()
+    session.permanent = True
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token
     return jsonify(
@@ -249,6 +258,7 @@ def auth_change_password():
     db.session.commit()
 
     session.clear()
+    session.permanent = True
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token
     return jsonify(
@@ -386,7 +396,10 @@ def create_episode(project_id: int):
 
     data = request.get_json(silent=True) or {}
     next_num = max((ep.episode_number for ep in project.episodes), default=0) + 1
-    episode_number = int(data.get("episode_number") or next_num)
+    try:
+        episode_number = int(data.get("episode_number") or next_num)
+    except (TypeError, ValueError):
+        return jsonify({"error": "회차 번호는 숫자로 입력해 주세요."}), 400
     title = str(data.get("title", "")).strip() or f"{episode_number}화. 제목 없음"
 
     episode = Episode(
@@ -437,7 +450,10 @@ def update_episode(episode_id: int):
         if title:
             episode.title = title
     if "episode_number" in data and data["episode_number"] is not None:
-        episode.episode_number = int(data["episode_number"])
+        try:
+            episode.episode_number = int(data["episode_number"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "회차 번호는 숫자로 입력해 주세요."}), 400
     if "content" in data:
         episode.content = str(data["content"])
     if "scheduled_at" in data:
@@ -517,6 +533,8 @@ def update_preset(preset_id: int):
     preset = db.session.get(PlatformPreset, preset_id)
     if preset is None:
         return jsonify({"error": "프리셋을 찾을 수 없습니다."}), 404
+    if preset.is_default:
+        return jsonify({"error": "기본 플랫폼 프리셋은 수정할 수 없습니다."}), 403
 
     data = request.get_json(silent=True) or {}
     if "name" in data:
@@ -530,8 +548,11 @@ def update_preset(preset_id: int):
             return jsonify({"error": "이미 동일한 이름의 플랫폼 프리셋이 존재합니다."}), 409
         preset.name = name
 
-    min_chars = int(data.get("min_chars", preset.min_chars))
-    rec_chars = int(data.get("recommended_chars", preset.recommended_chars))
+    try:
+        min_chars = int(data.get("min_chars", preset.min_chars))
+        rec_chars = int(data.get("recommended_chars", preset.recommended_chars))
+    except (TypeError, ValueError):
+        return jsonify({"error": "최소/권장 글자수는 숫자로 입력해 주세요."}), 400
     if min_chars <= 0 or rec_chars < min_chars:
         return jsonify({"error": "권장 글자수는 최소 글자수 이상이어야 합니다."}), 400
 

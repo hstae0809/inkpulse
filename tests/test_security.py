@@ -249,3 +249,28 @@ def test_ai_security_guard_and_spellcheck_dos_limits(app_instance) -> None:
     _, hdrs = _register(client, "ai_tester")
     oversized = "가" * (AISecurityGuard.MAX_TEXT_CHARS + 1)
     assert client.post("/api/spellcheck", json={"text": oversized}, headers=hdrs).status_code == 400
+
+
+def test_strict_csp_default_preset_bfla_and_fuzzing_400(app_instance) -> None:
+    client = app_instance.test_client()
+    res = client.get("/")
+    csp = res.headers.get("Content-Security-Policy", "")
+    assert "script-src 'self'" in csp and "script-src 'self' 'unsafe-inline'" not in csp
+
+    _, hdrs = _register(client, "fuzz_tester")
+    # Default presets cannot be mutated (BFLA defense)
+    presets = client.get("/api/presets", headers=hdrs).get_json()
+    default_preset = next(p for p in presets if p["is_default"])
+    assert client.put(
+        f"/api/presets/{default_preset['id']}",
+        json={"name": "hacked", "min_chars": 1, "recommended_chars": 1},
+        headers=hdrs,
+    ).status_code == 403
+
+    # Non-integer fuzzing returns 400 instead of 500
+    proj = client.post("/api/projects", json={"title": "Fuzz"}, headers=hdrs).get_json()
+    assert client.post(
+        f"/api/projects/{proj['id']}/episodes",
+        json={"episode_number": "not-a-number"},
+        headers=hdrs,
+    ).status_code == 400

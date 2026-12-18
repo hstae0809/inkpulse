@@ -50,7 +50,7 @@ def create_app(config_class: type[Config] = Config) -> Flask:
         )
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "default-src 'self'; script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             "object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         )
