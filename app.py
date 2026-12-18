@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask
+from flask import Flask, request
+from flask.sessions import SecureCookieSessionInterface
 
 from config import Config
 from models import db, run_sqlite_migrations, seed_initial_data
@@ -16,9 +17,22 @@ from routes.web import web_bp
 load_dotenv()
 
 
+class HttpsAwareSessionInterface(SecureCookieSessionInterface):
+    """Automatically set the Secure cookie flag whenever the request arrives via HTTPS."""
+
+    def get_cookie_secure(self, app: Flask) -> bool:
+        if super().get_cookie_secure(app):
+            return True
+        return (
+            request.is_secure
+            or request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
+        )
+
+
 def create_app(config_class: type[Config] = Config) -> Flask:
     app = Flask(__name__, instance_relative_config=True)
     app.config.from_object(config_class)
+    app.session_interface = HttpsAwareSessionInterface()
 
     Path(app.instance_path).mkdir(parents=True, exist_ok=True)
 
@@ -34,6 +48,23 @@ def create_app(config_class: type[Config] = Config) -> Flask:
         response.headers.setdefault(
             "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
         )
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        )
+
+        # Enforce HSTS whenever served over HTTPS
+        is_https = (
+            request.is_secure
+            or request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
+        )
+        if is_https:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+
         return response
 
     with app.app_context():

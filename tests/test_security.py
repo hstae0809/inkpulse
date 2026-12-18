@@ -6,12 +6,15 @@ import pytest
 
 from app import create_app
 from config import Config, TestConfig
-from routes.api import _LOGIN_FAILURES
+from models import User, db
+from routes.api import _ACCOUNT_LOGIN_FAILURES, _LOGIN_FAILURES, _REGISTER_ATTEMPTS
 
 
 @pytest.fixture()
 def app_instance():
     _LOGIN_FAILURES.clear()
+    _ACCOUNT_LOGIN_FAILURES.clear()
+    _REGISTER_ATTEMPTS.clear()
     return create_app(TestConfig)
 
 
@@ -25,7 +28,7 @@ def _register(client, username: str, password: str = "securepass123") -> tuple[d
 
 def test_sql_injection_payloads_safely_handled(app_instance) -> None:
     client = app_instance.test_client()
-    _, _ = _register(client, "victim_user", "correct_password")
+    _, _ = _register(client, "victim_user", "correct_pass1")
 
     # 1) SQLi attempt on login must fail with 401
     sqli_client = app_instance.test_client()
@@ -39,7 +42,7 @@ def test_sql_injection_payloads_safely_handled(app_instance) -> None:
     # 2) Verify users table is intact after DROP TABLE payload
     ok_login = sqli_client.post(
         "/api/auth/login",
-        json={"username": "victim_user", "password": "correct_password"},
+        json={"username": "victim_user", "password": "correct_pass1"},
     )
     assert ok_login.status_code == 200
 
@@ -113,9 +116,52 @@ def test_login_brute_force_rate_limit(app_instance) -> None:
     _register(client, "target_user", "realpass123")
 
     attacker = app_instance.test_client()
-    for _ in range(15):
-        r = attacker.post("/api/auth/login", json={"username": "target_user", "password": "wrong"})
+    # Even if attacker spoofs X-Forwarded-For on every request, per-account 5-attempt lockout blocks them
+    for idx in range(5):
+        r = attacker.post(
+            "/api/auth/login",
+            json={"username": "target_user", "password": "wrong"},
+            headers={"X-Forwarded-For": f"203.0.113.{idx + 1}"},
+        )
         assert r.status_code == 401
 
-    blocked = attacker.post("/api/auth/login", json={"username": "target_user", "password": "wrong"})
+    blocked = attacker.post(
+        "/api/auth/login",
+        json={"username": "target_user", "password": "wrong"},
+        headers={"X-Forwarded-For": "203.0.113.99"},
+    )
     assert blocked.status_code == 429
+    assert int(blocked.headers.get("Retry-After", "0")) > 0
+
+
+def test_password_policy_and_legacy_login_compat(app_instance) -> None:
+    client = app_instance.test_client()
+    # Weak passwords rejected on new registration
+    assert client.post("/api/auth/register", json={"username": "weak1", "password": "1234"}).status_code == 400
+    assert client.post("/api/auth/register", json={"username": "weak2", "password": "abcdefgh"}).status_code == 400
+    assert client.post("/api/auth/register", json={"username": "weak3", "password": "12345678"}).status_code == 400
+    assert client.post("/api/auth/register", json={"username": "strong1", "password": "writer2026"}).status_code == 201
+
+    # Existing legacy 4-char account can still log in seamlessly
+    with app_instance.app_context():
+        legacy = User(username="legacy_family")
+        legacy.set_password("1234")
+        db.session.add(legacy)
+        db.session.commit()
+
+    login_res = client.post("/api/auth/login", json={"username": "legacy_family", "password": "1234"})
+    assert login_res.status_code == 200
+
+
+def test_https_enforces_secure_cookie_hsts_and_csp(app_instance) -> None:
+    client = app_instance.test_client()
+    res = client.post(
+        "/api/auth/register",
+        json={"username": "https_writer", "password": "securepass123"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert res.status_code == 201
+    cookies = res.headers.getlist("Set-Cookie")
+    assert cookies and all("secure" in c.lower() and "httponly" in c.lower() for c in cookies)
+    assert "max-age=31536000" in res.headers.get("Strict-Transport-Security", "")
+    assert "frame-ancestors 'none'" in res.headers.get("Content-Security-Policy", "")

@@ -37,7 +37,8 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     JSON_AS_ASCII = False
 
-    # Hardened session cookie settings
+    # Hardened session cookie & request limit settings
+    MAX_CONTENT_LENGTH = 2 * 1024 * 1024  # 2MB DoS payload guard
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "0") == "1"

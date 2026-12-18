@@ -6,11 +6,15 @@ import pytest
 
 from app import create_app
 from config import TestConfig
+from routes.api import _ACCOUNT_LOGIN_FAILURES, _LOGIN_FAILURES, _REGISTER_ATTEMPTS
 from services.spellcheck_service import RuleBasedKoreanSpellChecker, SpellCheckService
 
 
 @pytest.fixture()
 def app_instance():
+    _LOGIN_FAILURES.clear()
+    _ACCOUNT_LOGIN_FAILURES.clear()
+    _REGISTER_ATTEMPTS.clear()
     return create_app(TestConfig)
 
 

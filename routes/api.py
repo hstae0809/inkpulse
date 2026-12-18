@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import time
 from collections import defaultdict
 
@@ -22,32 +23,71 @@ from services.spellcheck_service import SpellCheckService
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 spellcheck_service = SpellCheckService()
 
-# In-memory login brute-force protection: max 15 failed attempts per 5 minutes per IP
+# In-memory brute-force protection:
+# - Per-account: max 5 failed login attempts per 5 minutes (prevents X-Forwarded-For spoofing bypass)
+# - Per-IP: max 10 failed login attempts per 5 minutes
+# - Per-IP register: max 10 registrations per 10 minutes
 _LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
+_ACCOUNT_LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
+_REGISTER_ATTEMPTS: dict[str, list[float]] = defaultdict(list)
 _LOGIN_WINDOW_SEC = 300.0
-_LOGIN_MAX_FAILURES = 15
+_LOGIN_MAX_IP_FAILURES = 10
+_LOGIN_MAX_ACCOUNT_FAILURES = 5
+_REGISTER_WINDOW_SEC = 600.0
+_REGISTER_MAX_ATTEMPTS = 10
 
 
 def _client_ip() -> str:
+    # Prefer direct remote_addr (proxy-safe; avoids spoofed leading X-Forwarded-For values)
+    remote = (request.remote_addr or "").strip()
+    if remote and remote not in ("127.0.0.1", "::1"):
+        return remote
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "unknown"
+        # Use the right-most proxy-appended IP rather than client-spoofable left-most IP
+        return forwarded.split(",")[-1].strip()
+    return remote or "unknown"
 
 
-def _is_login_rate_limited(ip: str) -> bool:
+def _prune_window(bucket: dict[str, list[float]], key: str, window_sec: float) -> list[float]:
     now = time.monotonic()
-    recent = [ts for ts in _LOGIN_FAILURES.get(ip, []) if now - ts < _LOGIN_WINDOW_SEC]
-    _LOGIN_FAILURES[ip] = recent
-    return len(recent) >= _LOGIN_MAX_FAILURES
+    recent = [ts for ts in bucket.get(key, []) if now - ts < window_sec]
+    bucket[key] = recent
+    return recent
 
 
-def _record_login_failure(ip: str) -> None:
-    _LOGIN_FAILURES[ip].append(time.monotonic())
+def _login_retry_after(ip: str, username: str) -> int:
+    now = time.monotonic()
+    ip_recent = _prune_window(_LOGIN_FAILURES, ip, _LOGIN_WINDOW_SEC)
+    user_key = username.lower()
+    acct_recent = _prune_window(_ACCOUNT_LOGIN_FAILURES, user_key, _LOGIN_WINDOW_SEC) if user_key else []
+    wait_sec = 0.0
+    if len(ip_recent) >= _LOGIN_MAX_IP_FAILURES:
+        wait_sec = max(wait_sec, _LOGIN_WINDOW_SEC - (now - ip_recent[0]))
+    if user_key and len(acct_recent) >= _LOGIN_MAX_ACCOUNT_FAILURES:
+        wait_sec = max(wait_sec, _LOGIN_WINDOW_SEC - (now - acct_recent[0]))
+    return int(wait_sec) + 1 if wait_sec > 0 else 0
 
 
-def _clear_login_failures(ip: str) -> None:
+def _record_login_failure(ip: str, username: str) -> None:
+    now = time.monotonic()
+    _LOGIN_FAILURES[ip].append(now)
+    if username:
+        _ACCOUNT_LOGIN_FAILURES[username.lower()].append(now)
+
+
+def _clear_login_failures(ip: str, username: str) -> None:
     _LOGIN_FAILURES.pop(ip, None)
+    if username:
+        _ACCOUNT_LOGIN_FAILURES.pop(username.lower(), None)
+
+
+def _is_strong_new_password(password: str) -> bool:
+    return (
+        len(password) >= 8
+        and bool(re.search(r"[A-Za-z]", password))
+        and bool(re.search(r"\d", password))
+    )
 
 
 def _current_user(require_csrf_token: bool = False) -> User | None:
@@ -81,17 +121,26 @@ def _require_user():
 
 @api_bp.route("/auth/register", methods=["POST"])
 def auth_register():
+    ip = _client_ip()
+    reg_recent = _prune_window(_REGISTER_ATTEMPTS, ip, _REGISTER_WINDOW_SEC)
+    if len(reg_recent) >= _REGISTER_MAX_ATTEMPTS:
+        res = jsonify({"error": "회원가입 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."})
+        res.status_code = 429
+        res.headers["Retry-After"] = str(int(_REGISTER_WINDOW_SEC))
+        return res
+
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
 
     if len(username) < 2 or len(username) > 40:
         return jsonify({"error": "아이디는 2자 이상 40자 이하로 입력해 주세요."}), 400
-    if len(password) < 4:
-        return jsonify({"error": "비밀번호는 4자 이상 입력해 주세요."}), 400
+    if not _is_strong_new_password(password):
+        return jsonify({"error": "비밀번호는 8자 이상이며 영문과 숫자를 모두 포함해야 합니다."}), 400
     if User.query.filter_by(username=username).first():
         return jsonify({"error": "이미 사용 중인 아이디입니다."}), 409
 
+    _REGISTER_ATTEMPTS[ip].append(time.monotonic())
     user = User(username=username)
     user.set_password(password)
     db.session.add(user)
@@ -116,19 +165,28 @@ def auth_register():
 @api_bp.route("/auth/login", methods=["POST"])
 def auth_login():
     ip = _client_ip()
-    if _is_login_rate_limited(ip):
-        return jsonify({"error": "로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요."}), 429
-
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
 
+    retry_after = _login_retry_after(ip, username)
+    if retry_after > 0:
+        res = jsonify(
+            {
+                "error": f"로그인 시도가 너무 많습니다. {retry_after}초 후 다시 시도해 주세요.",
+                "retry_after": retry_after,
+            }
+        )
+        res.status_code = 429
+        res.headers["Retry-After"] = str(retry_after)
+        return res
+
     user = User.query.filter_by(username=username).first()
     if user is None or not user.check_password(password):
-        _record_login_failure(ip)
+        _record_login_failure(ip, username)
         return jsonify({"error": "아이디 또는 비밀번호가 올바르지 않습니다."}), 401
 
-    _clear_login_failures(ip)
+    _clear_login_failures(ip, username)
     session.clear()
     session["user_id"] = user.id
     session["workspace_token"] = user.workspace_token

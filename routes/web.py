@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+
 from flask import Blueprint, redirect, render_template, session, url_for
 
 from models import User, db
@@ -15,7 +17,7 @@ def _get_session_user() -> User | None:
     if not uid or not token:
         return None
     user = db.session.get(User, uid)
-    if user is None or user.workspace_token != token:
+    if user is None or not hmac.compare_digest(user.workspace_token, str(token)):
         session.clear()
         return None
     return user
@@ -34,6 +36,6 @@ def workspace(token: str):
     user = _get_session_user()
     if user is None:
         return redirect(url_for("web.index"))
-    if user.workspace_token != token:
+    if not hmac.compare_digest(user.workspace_token, str(token)):
         return redirect(url_for("web.workspace", token=user.workspace_token))
     return render_template("index.html", current_user=user)

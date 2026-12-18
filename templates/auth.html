@@ -44,7 +44,7 @@
         <input
           type="password"
           id="passwordInput"
-          placeholder="비밀번호를 입력하세요 (4자 이상)"
+          placeholder="비밀번호를 입력하세요"
           autocomplete="current-password"
           required
           minlength="4"
@@ -82,6 +82,11 @@
       tabRegister.classList.toggle("active", mode === "register");
       authSubmitBtn.textContent = mode === "login" ? "로그인" : "회원가입 후 내 작업실 열기";
       passwordInput.autocomplete = mode === "login" ? "current-password" : "new-password";
+      passwordInput.minLength = mode === "login" ? 4 : 8;
+      passwordInput.placeholder =
+        mode === "login"
+          ? "비밀번호를 입력하세요"
+          : "비밀번호 (8자 이상, 영문+숫자 포함)";
       authError.classList.add("hidden");
     }
 
