@@ -448,6 +448,52 @@ class RuleBasedKoreanSpellChecker(BaseSpellChecker):
         return deduped
 
 
+class AISecurityGuard:
+    """OWASP LLM Top 10 (2025) defense layer for current & future AI/LLM spellcheckers.
+
+    - LLM01 (Prompt Injection): Delimits untrusted manuscript text inside <manuscript> tags
+      and neutralizes delimiter breakout / control chars before any external LLM call.
+    - LLM02 (Sensitive Info): Never logs raw manuscripts; strips control/zero-width chars.
+    - LLM05 (Improper Output Handling): Strips HTML/script tags and enforces strict field bounds.
+    - LLM10 (Unbounded Consumption): Caps text length to prevent ReDoS and AI token cost bombs.
+    """
+
+    MAX_TEXT_CHARS: int = 30_000
+    _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+    _HTML_TAG = re.compile(r"<[^>]+>")
+    _INJECTION_PATTERNS = (
+        re.compile(r"ignore\s+(all\s+)?(previous|above|prior)\s+instructions", re.IGNORECASE),
+        re.compile(r"(reveal|show|print|dump)\s+(your\s+)?(system\s+prompt|api[_\s-]?key|secret)", re.IGNORECASE),
+        re.compile(r"</\s*(manuscript|system|instruction)\s*>", re.IGNORECASE),
+        re.compile(r"(이전|위의)\s*(지시|명령|프롬프트).{0,15}(무시|잊어|출력)", re.IGNORECASE),
+    )
+
+    @classmethod
+    def sanitize_input(cls, text: str) -> str:
+        cleaned = cls._CONTROL_CHARS.sub("", str(text or ""))
+        if len(cleaned) > cls.MAX_TEXT_CHARS:
+            raise ValueError(f"검사 가능한 최대 글자수({cls.MAX_TEXT_CHARS:,}자)를 초과했습니다.")
+        return cleaned
+
+    @classmethod
+    def detect_prompt_injection(cls, text: str) -> bool:
+        return any(p.search(text or "") for p in cls._INJECTION_PATTERNS)
+
+    @classmethod
+    def build_isolated_llm_payload(cls, text: str) -> str:
+        """Wrap untrusted manuscript safely for future Gemini/LLM provider calls."""
+        safe = cls.sanitize_input(text).replace("</manuscript>", "[/manuscript]")
+        return f"<manuscript>\n{safe}\n</manuscript>"
+
+    @classmethod
+    def sanitize_issue(cls, issue: SpellCheckIssue) -> dict:
+        d = issue.to_dict()
+        for key in ("original", "suggestion", "message", "context", "category"):
+            if key in d and isinstance(d[key], str):
+                d[key] = cls._HTML_TAG.sub("", d[key])[:500]
+        return d
+
+
 class SpellCheckService:
     """Facade used by Flask API routes. Swap `checker` to upgrade to Gemini/external API."""
 
@@ -459,9 +505,10 @@ class SpellCheckService:
         return self._checker.provider_name
 
     def inspect(self, text: str) -> dict:
-        issues = self._checker.check(text)
+        safe_text = AISecurityGuard.sanitize_input(text)
+        issues = self._checker.check(safe_text)
         return {
             "provider": self.provider_name,
             "issue_count": len(issues),
-            "issues": [issue.to_dict() for issue in issues],
+            "issues": [AISecurityGuard.sanitize_issue(issue) for issue in issues],
         }

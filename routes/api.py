@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import re
+import secrets
 import time
 from collections import defaultdict
 
@@ -18,7 +19,7 @@ from models import (
     db,
     seed_user_welcome_project,
 )
-from services.spellcheck_service import SpellCheckService
+from services.spellcheck_service import AISecurityGuard, SpellCheckService
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 spellcheck_service = SpellCheckService()
@@ -30,11 +31,14 @@ spellcheck_service = SpellCheckService()
 _LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
 _ACCOUNT_LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
 _REGISTER_ATTEMPTS: dict[str, list[float]] = defaultdict(list)
+_SPELLCHECK_CALLS: dict[str, list[float]] = defaultdict(list)
 _LOGIN_WINDOW_SEC = 300.0
 _LOGIN_MAX_IP_FAILURES = 10
 _LOGIN_MAX_ACCOUNT_FAILURES = 5
 _REGISTER_WINDOW_SEC = 600.0
 _REGISTER_MAX_ATTEMPTS = 10
+_SPELLCHECK_WINDOW_SEC = 60.0
+_SPELLCHECK_MAX_CALLS = 30
 
 
 def _client_ip() -> str:
@@ -200,8 +204,60 @@ def auth_login():
 
 @api_bp.route("/auth/logout", methods=["POST"])
 def auth_logout():
+    _, err = _require_user()
+    if err:
+        return err
     session.clear()
     return jsonify({"logged_out": True})
+
+
+@api_bp.route("/auth/change-password", methods=["POST"])
+def auth_change_password():
+    user, err = _require_user()
+    if err:
+        return err
+
+    ip = _client_ip()
+    retry_after = _login_retry_after(ip, user.username)
+    if retry_after > 0:
+        res = jsonify(
+            {
+                "error": f"비밀번호 확인 실패가 너무 많습니다. {retry_after}초 후 다시 시도해 주세요.",
+                "retry_after": retry_after,
+            }
+        )
+        res.status_code = 429
+        res.headers["Retry-After"] = str(retry_after)
+        return res
+
+    data = request.get_json(silent=True) or {}
+    current_password = str(data.get("current_password", ""))
+    new_password = str(data.get("new_password", ""))
+
+    if not user.check_password(current_password):
+        _record_login_failure(ip, user.username)
+        return jsonify({"error": "현재 비밀번호가 올바르지 않습니다."}), 401
+    if not _is_strong_new_password(new_password):
+        return jsonify({"error": "새 비밀번호는 8자 이상이며 영문과 숫자를 모두 포함해야 합니다."}), 400
+    if current_password == new_password:
+        return jsonify({"error": "새 비밀번호는 현재 비밀번호와 다르게 설정해 주세요."}), 400
+
+    _clear_login_failures(ip, user.username)
+    user.set_password(new_password)
+    # Rotate workspace token on password change to invalidate any leaked old session/URL
+    user.workspace_token = secrets.token_urlsafe(18)
+    db.session.commit()
+
+    session.clear()
+    session["user_id"] = user.id
+    session["workspace_token"] = user.workspace_token
+    return jsonify(
+        {
+            "changed": True,
+            "workspace_token": user.workspace_token,
+            "workspace_url": url_for("web.workspace", token=user.workspace_token),
+        }
+    )
 
 
 @api_bp.route("/auth/me", methods=["GET"])
@@ -412,6 +468,9 @@ def delete_episode(episode_id: int):
 
 @api_bp.route("/presets", methods=["GET"])
 def list_presets():
+    _, err = _require_user()
+    if err:
+        return err
     presets = PlatformPreset.query.order_by(PlatformPreset.id.asc()).all()
     return jsonify([p.to_dict() for p in presets])
 
@@ -506,12 +565,29 @@ def delete_preset(preset_id: int):
 
 @api_bp.route("/spellcheck", methods=["POST"])
 def run_spellcheck():
-    _, err = _require_user()
+    user, err = _require_user()
     if err:
         return err
+
+    key = f"u:{user.id}:{_client_ip()}"
+    recent = _prune_window(_SPELLCHECK_CALLS, key, _SPELLCHECK_WINDOW_SEC)
+    if len(recent) >= _SPELLCHECK_MAX_CALLS:
+        res = jsonify({"error": "맞춤법 검사 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."})
+        res.status_code = 429
+        res.headers["Retry-After"] = str(int(_SPELLCHECK_WINDOW_SEC))
+        return res
+    _SPELLCHECK_CALLS[key].append(time.monotonic())
+
     data = request.get_json(silent=True) or {}
     text_body = str(data.get("text", ""))
-    result = spellcheck_service.inspect(text_body)
+    if len(text_body) > AISecurityGuard.MAX_TEXT_CHARS:
+        return jsonify(
+            {"error": f"검사 가능한 최대 글자수({AISecurityGuard.MAX_TEXT_CHARS:,}자)를 초과했습니다."}
+        ), 400
+    try:
+        result = spellcheck_service.inspect(text_body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify(result)
 
 
@@ -604,13 +680,15 @@ def create_feedback():
 
 @api_bp.route("/feedbacks/<int:feedback_id>", methods=["PUT"])
 def update_feedback(feedback_id: int):
-    _, err = _require_user()
+    user, err = _require_user()
     if err:
         return err
 
     fb = db.session.get(Feedback, feedback_id)
     if fb is None:
         return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
+    if fb.author != user.username:
+        return jsonify({"error": "본인이 작성한 피드백만 수정할 수 있습니다."}), 403
 
     data = request.get_json(silent=True) or {}
     if "status" in data and data["status"] in ("open", "done"):
@@ -621,13 +699,15 @@ def update_feedback(feedback_id: int):
 
 @api_bp.route("/feedbacks/<int:feedback_id>", methods=["DELETE"])
 def delete_feedback(feedback_id: int):
-    _, err = _require_user()
+    user, err = _require_user()
     if err:
         return err
 
     fb = db.session.get(Feedback, feedback_id)
     if fb is None:
         return jsonify({"error": "피드백을 찾을 수 없습니다."}), 404
+    if fb.author != user.username:
+        return jsonify({"error": "본인이 작성한 피드백만 삭제할 수 있습니다."}), 403
 
     db.session.delete(fb)
     db.session.commit()

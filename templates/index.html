@@ -51,6 +51,7 @@
         <button id="themeToggleBtn" class="btn btn-ghost btn-sm" title="다크모드 전환">🌙 다크</button>
         <div class="user-pill" title="개인 토큰 격리 작업실">
           <span>👤 {{ current_user.username }}</span>
+          <button id="openPasswordModalBtn" class="icon-btn" title="비밀번호 변경">🔑 비번변경</button>
           <button id="logoutBtn" class="icon-btn" title="로그아웃">로그아웃</button>
         </div>
       </div>
@@ -226,6 +227,36 @@
           <span id="feedbackCountBadge" class="provider-badge">0건</span>
         </div>
         <div id="feedbackListContainer" class="feedback-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Password Change Modal -->
+  <div id="passwordModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🔑 비밀번호 변경</h3>
+        <button id="closePasswordModalBtn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="passwordForm" class="auth-form">
+          <div class="auth-field">
+            <label for="currentPasswordInput">현재 비밀번호</label>
+            <input type="password" id="currentPasswordInput" autocomplete="current-password" required />
+          </div>
+          <div class="auth-field">
+            <label for="newPasswordInput">새 비밀번호 (8자 이상, 영문+숫자)</label>
+            <input type="password" id="newPasswordInput" autocomplete="new-password" minlength="8" required />
+          </div>
+          <div class="auth-field">
+            <label for="confirmPasswordInput">새 비밀번호 확인</label>
+            <input type="password" id="confirmPasswordInput" autocomplete="new-password" minlength="8" required />
+          </div>
+          <div id="passwordError" class="auth-error hidden"></div>
+          <button type="submit" id="passwordSubmitBtn" class="btn btn-primary auth-submit">
+            비밀번호 변경 및 보안 토큰 갱신
+          </button>
+        </form>
       </div>
     </div>
   </div>

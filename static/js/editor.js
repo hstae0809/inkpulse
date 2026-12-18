@@ -1,6 +1,6 @@
 /* InkPulse Frontend Logic — Personal Workspace Token, Instant Inline Project CRUD, Weekly Schedule Alarms, Spellcheck v2 */
 
-const WORKSPACE_TOKEN = document.body.dataset.workspaceToken || "";
+let WORKSPACE_TOKEN = document.body.dataset.workspaceToken || "";
 const CURRENT_USERNAME = document.body.dataset.username || "";
 const DAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
 
@@ -1159,6 +1159,73 @@ function bindEvents() {
     const cur = document.documentElement.getAttribute("data-theme") || "light";
     applyTheme(cur === "dark" ? "light" : "dark");
   });
+
+  // Password Change Modal
+  const openPwdBtn = document.getElementById("openPasswordModalBtn");
+  const closePwdBtn = document.getElementById("closePasswordModalBtn");
+  const pwdModal = document.getElementById("passwordModal");
+  const pwdForm = document.getElementById("passwordForm");
+  const pwdError = document.getElementById("passwordError");
+  const curPwdIn = document.getElementById("currentPasswordInput");
+  const newPwdIn = document.getElementById("newPasswordInput");
+  const cfmPwdIn = document.getElementById("confirmPasswordInput");
+
+  const closePwdModal = () => {
+    if (!pwdModal) return;
+    pwdModal.classList.add("hidden");
+    if (pwdForm) pwdForm.reset();
+    if (pwdError) pwdError.classList.add("hidden");
+  };
+
+  if (openPwdBtn && pwdModal) {
+    openPwdBtn.addEventListener("click", () => {
+      closeAllDrawers();
+      pwdModal.classList.remove("hidden");
+      if (curPwdIn) curPwdIn.focus();
+    });
+  }
+  if (closePwdBtn) closePwdBtn.addEventListener("click", closePwdModal);
+  if (pwdModal) {
+    pwdModal.addEventListener("click", (e) => {
+      if (e.target === pwdModal) closePwdModal();
+    });
+  }
+  if (pwdForm) {
+    pwdForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (pwdError) pwdError.classList.add("hidden");
+      const current_password = curPwdIn.value;
+      const new_password = newPwdIn.value;
+      const confirm_password = cfmPwdIn.value;
+      if (new_password !== confirm_password) {
+        if (pwdError) {
+          pwdError.textContent = "새 비밀번호와 확인 비밀번호가 일치하지 않습니다.";
+          pwdError.classList.remove("hidden");
+        }
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/auth/change-password", {
+          method: "POST",
+          body: JSON.stringify({ current_password, new_password }),
+        });
+        if (res.workspace_token) {
+          WORKSPACE_TOKEN = res.workspace_token;
+          document.body.dataset.workspaceToken = res.workspace_token;
+        }
+        if (res.workspace_url && window.history && window.history.replaceState) {
+          window.history.replaceState(null, "", res.workspace_url);
+        }
+        closePwdModal();
+        showToast("비밀번호가 안전하게 변경되었고 보안 토큰이 갱신되었습니다.");
+      } catch (err) {
+        if (pwdError) {
+          pwdError.textContent = err.message || "비밀번호 변경에 실패했습니다.";
+          pwdError.classList.remove("hidden");
+        }
+      }
+    });
+  }
 
   els.logoutBtn.addEventListener("click", async () => {
     if (state.isDirty && state.activeEpisodeId) {

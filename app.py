@@ -55,6 +55,11 @@ def create_app(config_class: type[Config] = Config) -> Flask:
             "object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         )
 
+        # Prevent private manuscripts & API payloads from being cached on shared browsers/proxies
+        if request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            response.headers["Pragma"] = "no-cache"
+
         # Enforce HSTS whenever served over HTTPS
         is_https = (
             request.is_secure
